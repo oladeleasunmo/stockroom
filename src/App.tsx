@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   initialData,
   type Category,
@@ -40,40 +41,164 @@ const descriptions: Record<Page, string> = {
   settings: "Manage your workspace, profile and preferences.",
 };
 
-const storageKey = "stockroom-demo-v1";
+const storageKey = "stockroom-demo-v2";
 const money = (value: number, currency = "GBP") =>
   new Intl.NumberFormat("en-GB", { style: "currency", currency, maximumFractionDigits: 2 }).format(
     value,
   );
-const date = (value: string) =>
-  new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "numeric" }).format(
-    new Date(value),
+const date = (value: string) => {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return "Invalid date";
+  return new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "numeric" }).format(
+    parsed,
   );
-const dateTime = (value: string) =>
-  new Intl.DateTimeFormat("en-GB", {
+};
+const dateTime = (value: string) => {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return "Invalid date";
+  return new Intl.DateTimeFormat("en-GB", {
     day: "2-digit",
     month: "short",
     hour: "2-digit",
     minute: "2-digit",
-  }).format(new Date(value));
+  }).format(parsed);
+};
+
+function getPageFromHash(): Page {
+  const hash = location.hash.replace(/^#/, "");
+  return nav.find((item) => item.id === hash)?.id ?? "overview";
+}
+
+const isOutOfStock = (product: Product): boolean => product.quantity === 0;
+const isLowStock = (product: Product): boolean =>
+  product.quantity > 0 && product.quantity <= product.reorderLevel;
+
 const stockStatus = (product: Product) =>
-  product.quantity === 0
-    ? "Out of stock"
-    : product.quantity <= product.reorderLevel
-      ? "Low stock"
-      : "In stock";
+  isOutOfStock(product) ? "Out of stock" : isLowStock(product) ? "Low stock" : "In stock";
 const statusClass = (status: string) => status.toLowerCase().replaceAll(" ", "-");
+const monogram = (label: string) => label.trim().slice(0, 2).toUpperCase() || "PR";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidCategory(value: unknown): value is Category {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.name === "string" &&
+    typeof value.description === "string"
+  );
+}
+
+function isValidProduct(value: unknown): value is Product {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.name === "string" &&
+    typeof value.sku === "string" &&
+    typeof value.categoryId === "string" &&
+    typeof value.description === "string" &&
+    typeof value.unitCost === "number" &&
+    Number.isFinite(value.unitCost) &&
+    typeof value.sellingPrice === "number" &&
+    Number.isFinite(value.sellingPrice) &&
+    typeof value.quantity === "number" &&
+    Number.isFinite(value.quantity) &&
+    typeof value.reorderLevel === "number" &&
+    Number.isFinite(value.reorderLevel) &&
+    typeof value.createdAt === "string" &&
+    typeof value.updatedAt === "string"
+  );
+}
+
+function isValidMovement(value: unknown): value is StockMovement {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.productId === "string" &&
+    (value.type === "incoming" || value.type === "outgoing" || value.type === "adjustment") &&
+    typeof value.quantity === "number" &&
+    Number.isFinite(value.quantity) &&
+    typeof value.previousStock === "number" &&
+    Number.isFinite(value.previousStock) &&
+    typeof value.updatedStock === "number" &&
+    Number.isFinite(value.updatedStock) &&
+    typeof value.date === "string" &&
+    typeof value.notes === "string"
+  );
+}
+
+function sanitizeSettings(raw: unknown): Settings {
+  if (!isRecord(raw)) return initialData.settings;
+  return {
+    businessName:
+      typeof raw.businessName === "string" ? raw.businessName : initialData.settings.businessName,
+    businessInfo:
+      typeof raw.businessInfo === "string" ? raw.businessInfo : initialData.settings.businessInfo,
+    currency: typeof raw.currency === "string" ? raw.currency : initialData.settings.currency,
+    userName: typeof raw.userName === "string" ? raw.userName : initialData.settings.userName,
+    userEmail: typeof raw.userEmail === "string" ? raw.userEmail : initialData.settings.userEmail,
+    lowStockAlerts:
+      typeof raw.lowStockAlerts === "boolean"
+        ? raw.lowStockAlerts
+        : initialData.settings.lowStockAlerts,
+    weeklyDigest:
+      typeof raw.weeklyDigest === "boolean" ? raw.weeklyDigest : initialData.settings.weeklyDigest,
+  };
+}
+
+function sanitizeStoreData(raw: unknown): { data: StoreData; fromValidStorage: boolean } {
+  if (!isRecord(raw)) {
+    return { data: initialData, fromValidStorage: false };
+  }
+  const hasAnyDomainKey =
+    "categories" in raw || "products" in raw || "movements" in raw || "settings" in raw;
+  if (!hasAnyDomainKey) {
+    return { data: initialData, fromValidStorage: false };
+  }
+  const categories = Array.isArray(raw.categories)
+    ? raw.categories.filter(isValidCategory)
+    : initialData.categories;
+  const products = Array.isArray(raw.products)
+    ? raw.products.filter(isValidProduct)
+    : initialData.products;
+  const movements = Array.isArray(raw.movements)
+    ? raw.movements.filter(isValidMovement)
+    : initialData.movements;
+  const settings = sanitizeSettings(raw.settings);
+  return {
+    data: { categories, products, movements, settings },
+    fromValidStorage: true,
+  };
+}
 
 function useStore() {
+  const loadedFromStorageRef = useRef(false);
+  const isFirstWriteRef = useRef(true);
   const [data, setData] = useState<StoreData>(() => {
     try {
       const saved = localStorage.getItem(storageKey);
-      return saved ? JSON.parse(saved) : initialData;
+      if (!saved) return initialData;
+      const parsed: unknown = JSON.parse(saved);
+      const sanitized = sanitizeStoreData(parsed);
+      loadedFromStorageRef.current = sanitized.fromValidStorage;
+      return sanitized.data;
     } catch {
       return initialData;
     }
   });
-  useEffect(() => localStorage.setItem(storageKey, JSON.stringify(data)), [data]);
+  useEffect(() => {
+    if (isFirstWriteRef.current) {
+      isFirstWriteRef.current = false;
+      if (loadedFromStorageRef.current) return;
+    }
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(data));
+    } catch {
+      // Ignore storage quota or restricted-storage errors so UI remains functional.
+    }
+  }, [data]);
   return [data, setData] as const;
 }
 
@@ -114,12 +239,23 @@ function Status({ product }: { product: Product }) {
   );
 }
 
-function Empty({ title, text }: { title: string; text: string }) {
+function Empty({
+  title,
+  text,
+  compact = false,
+  action,
+}: {
+  title: string;
+  text: string;
+  compact?: boolean;
+  action?: ReactNode;
+}) {
   return (
-    <div className="empty">
+    <div className={compact ? "empty compact" : "empty"}>
       <div className="empty-mark">S</div>
       <strong>{title}</strong>
       <p>{text}</p>
+      {action}
     </div>
   );
 }
@@ -137,28 +273,286 @@ function Modal({
   children: ReactNode;
   size?: "normal" | "wide";
 }) {
+  const titleId = useId();
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
-    const handler = (event: KeyboardEvent) => event.key === "Escape" && onClose();
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = previousOverflow;
+    };
+  }, []);
+
+  useEffect(() => {
+    const previousActive =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.contains(document.activeElement)) {
+      dialog.focus();
+    }
+    const getFocusable = () =>
+      dialog
+        ? Array.from(
+            dialog.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          ).filter((el) => el.offsetParent !== null || el === document.activeElement)
+        : [];
+    const handler = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key === "Tab" && dialog) {
+        const focusable = getFocusable();
+        if (!focusable.length) {
+          event.preventDefault();
+          dialog.focus();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey) {
+          if (
+            document.activeElement === first ||
+            !dialog.contains(document.activeElement) ||
+            document.activeElement === dialog
+          ) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
     window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
-  return (
+    return () => {
+      window.removeEventListener("keydown", handler);
+      if (
+        previousActive &&
+        document.contains(previousActive) &&
+        !document.querySelector(".modal-backdrop")
+      ) {
+        previousActive.focus();
+      }
+    };
+  }, []);
+
+  return createPortal(
     <div
       className="modal-backdrop"
       onMouseDown={(event) => event.target === event.currentTarget && onClose()}
     >
-      <section className={`modal ${size}`} role="dialog" aria-modal="true">
+      <section
+        ref={dialogRef}
+        className={`modal ${size}`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
         <header>
           <div>
-            <h2>{title}</h2>
+            <h2 id={titleId}>{title}</h2>
             {subtitle && <p>{subtitle}</p>}
           </div>
-          <button className="icon-button" onClick={onClose} aria-label="Close">
+          <button type="button" className="icon-button" onClick={onClose} aria-label="Close">
             <Icon name="close" />
           </button>
         </header>
         {children}
       </section>
+    </div>,
+    document.body,
+  );
+}
+
+type ExportFormat = "csv" | "txt" | "json";
+
+function exportInventory(
+  data: StoreData,
+  format: ExportFormat,
+  notify: (message: string, tone?: "success" | "error") => void,
+) {
+  const categoryName = (categoryId: string) =>
+    data.categories.find((c) => c.id === categoryId)?.name || "";
+
+  const rows = data.products.map((p) => ({
+    id: p.id,
+    product: p.name,
+    sku: p.sku,
+    category: categoryName(p.categoryId),
+    unitCost: p.unitCost,
+    sellingPrice: p.sellingPrice,
+    available: p.quantity,
+    reorderLevel: p.reorderLevel,
+    stockValue: Number((p.unitCost * p.quantity).toFixed(2)),
+    status: stockStatus(p),
+    updatedAt: p.updatedAt,
+  }));
+
+  let content = "";
+  let mimeType = "text/plain;charset=utf-8";
+  let filename = "stockroom-inventory-report.txt";
+
+  if (format === "csv") {
+    const csvRows = [
+      ["Product", "SKU", "Category", "Unit cost", "Available", "Stock value", "Status"],
+      ...rows.map((r) => [
+        r.product,
+        r.sku,
+        r.category,
+        r.unitCost,
+        r.available,
+        r.stockValue.toFixed(2),
+        r.status,
+      ]),
+    ];
+    content = csvRows
+      .map((row) => row.map((cell) => `"${String(cell).replaceAll('"', '""')}"`).join(","))
+      .join("\n");
+    mimeType = "text/csv;charset=utf-8";
+    filename = "stockroom-inventory-report.csv";
+  } else if (format === "json") {
+    const totalUnits = data.products.reduce((sum, p) => sum + p.quantity, 0);
+    const totalValue = Number(
+      data.products.reduce((sum, p) => sum + p.unitCost * p.quantity, 0).toFixed(2),
+    );
+    content = JSON.stringify(
+      {
+        exportedAt: new Date().toISOString(),
+        workspace: data.settings.businessName,
+        currency: data.settings.currency,
+        totalProducts: rows.length,
+        totalUnits,
+        totalValue,
+        items: rows,
+      },
+      null,
+      2,
+    );
+    mimeType = "application/json;charset=utf-8";
+    filename = "stockroom-inventory-report.json";
+  } else {
+    const headers = ["Product", "SKU", "Category", "Unit cost", "Available", "Stock value", "Status"];
+    const tableRows = rows.map((r) => [
+      r.product,
+      r.sku,
+      r.category,
+      money(r.unitCost, data.settings.currency),
+      String(r.available),
+      money(r.stockValue, data.settings.currency),
+      r.status,
+    ]);
+    const widths = headers.map((h, col) =>
+      Math.max(h.length, ...tableRows.map((row) => row[col].length)),
+    );
+    const formatRow = (cols: string[]) =>
+      cols.map((col, idx) => col.padEnd(widths[idx])).join("  |  ");
+    const divider = "-".repeat(formatRow(headers).length);
+    const totalUnits = data.products.reduce((sum, p) => sum + p.quantity, 0);
+    const totalValue = data.products.reduce((sum, p) => sum + p.unitCost * p.quantity, 0);
+    content = [
+      "STOCKROOM — INVENTORY REPORT",
+      `Workspace: ${data.settings.businessName}`,
+      `Exported: ${dateTime(new Date().toISOString())}`,
+      `Summary: ${rows.length} products · ${totalUnits} units · ${money(totalValue, data.settings.currency)} total value`,
+      "",
+      divider,
+      formatRow(headers),
+      divider,
+      ...tableRows.map(formatRow),
+      divider,
+    ].join("\n");
+  }
+
+  const url = URL.createObjectURL(new Blob([content], { type: mimeType }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  notify(`${format.toUpperCase()} report exported.`);
+}
+
+function ExportMenu({
+  data,
+  notify,
+}: {
+  data: StoreData;
+  notify: (message: string, tone?: "success" | "error") => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (
+        wrapRef.current &&
+        event.target instanceof Node &&
+        !wrapRef.current.contains(event.target)
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const handleExport = (format: ExportFormat) => {
+    setOpen(false);
+    exportInventory(data, format, notify);
+  };
+
+  return (
+    <div className="export-menu-wrap" ref={wrapRef}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="button secondary"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <Icon name="download" />
+        Export
+        <Icon name="chevron" className={`export-caret ${open ? "open" : ""}`} />
+      </button>
+      {open && (
+        <div className="export-menu" role="menu" aria-label="Export inventory format">
+          <button type="button" role="menuitem" onClick={() => handleExport("csv")}>
+            <span>CSV (.csv)</span>
+            <small>Spreadsheet</small>
+          </button>
+          <button type="button" role="menuitem" onClick={() => handleExport("txt")}>
+            <span>Text (.txt)</span>
+            <small>Plain text</small>
+          </button>
+          <button type="button" role="menuitem" onClick={() => handleExport("json")}>
+            <span>JSON (.json)</span>
+            <small>Structured data</small>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -200,13 +594,25 @@ function Metric({
   );
 }
 
-function Overview({ data, setPage }: { data: StoreData; setPage: (page: Page) => void }) {
+const categoryColors = ["#1b59f8", "#39cf98", "#f3a73a", "#7459d9", "#ee6676", "#58a6a6"];
+
+function Overview({
+  data,
+  setData,
+  notify,
+  setPage,
+}: {
+  data: StoreData;
+  setData: React.Dispatch<React.SetStateAction<StoreData>>;
+  notify: (message: string, tone?: "success" | "error") => void;
+  setPage: (page: Page) => void;
+}) {
   const { products, categories, movements, settings } = data;
+  const [creating, setCreating] = useState(false);
   const value = products.reduce((sum, product) => sum + product.unitCost * product.quantity, 0);
-  const low = products.filter(
-    (product) => product.quantity > 0 && product.quantity <= product.reorderLevel,
-  );
-  const out = products.filter((product) => product.quantity === 0);
+  const low = products.filter(isLowStock);
+  const out = products.filter(isOutOfStock);
+  const inStockCount = products.filter((product) => !isOutOfStock(product)).length;
   const categoryValues = categories
     .map((category) => ({
       ...category,
@@ -215,14 +621,58 @@ function Overview({ data, setPage }: { data: StoreData; setPage: (page: Page) =>
         .reduce((sum, p) => sum + p.unitCost * p.quantity, 0),
     }))
     .sort((a, b) => b.value - a.value);
-  const maxCategory = Math.max(...categoryValues.map((category) => category.value));
-  const trend = [0.84, 0.89, 0.87, 0.93, 0.91, 0.96, 1].map((ratio) => value * ratio);
+  const maxCategory = categoryValues.reduce((max, category) => Math.max(max, category.value), 0);
+  const saveNewProduct = (draft: ProductDraft) => {
+    const now = new Date().toISOString();
+    setData((current) => ({
+      ...current,
+      products: [
+        { ...draft, id: `prod-${Date.now()}`, createdAt: now, updatedAt: now },
+        ...current.products,
+      ],
+    }));
+    setCreating(false);
+    notify("Product added to the local catalogue.");
+  };
+
+  const activityBuckets = useMemo(() => {
+    const byDay = new Map<
+      string,
+      { dayKey: string; label: string; incoming: number; outgoing: number }
+    >();
+    const sorted = [...movements].sort((a, b) => +new Date(a.date) - +new Date(b.date));
+    for (const movement of sorted) {
+      const parsed = new Date(movement.date);
+      if (Number.isNaN(parsed.getTime())) continue;
+      const dayKey = parsed.toISOString().slice(0, 10);
+      const existing = byDay.get(dayKey) ?? {
+        dayKey,
+        label: new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short" }).format(parsed),
+        incoming: 0,
+        outgoing: 0,
+      };
+      if (movement.type === "incoming") existing.incoming += Math.abs(movement.quantity);
+      else if (movement.type === "outgoing") existing.outgoing += Math.abs(movement.quantity);
+      byDay.set(dayKey, existing);
+    }
+    return Array.from(byDay.values()).slice(-7);
+  }, [movements]);
+
+  const recentIncoming = activityBuckets.reduce((sum, b) => sum + b.incoming, 0);
+  const recentOutgoing = activityBuckets.reduce((sum, b) => sum + b.outgoing, 0);
+  const recentVolume = recentIncoming + recentOutgoing;
+  const maxBucketUnits = activityBuckets.reduce(
+    (max, b) => Math.max(max, b.incoming, b.outgoing),
+    0,
+  );
+  const attentionItems = [...out, ...low];
+
   return (
     <>
       <PageHeader
         page="overview"
         action={
-          <Button icon="plus" onClick={() => setPage("products")}>
+          <Button icon="plus" onClick={() => setCreating(true)}>
             Add product
           </Button>
         }
@@ -231,7 +681,7 @@ function Overview({ data, setPage }: { data: StoreData; setPage: (page: Page) =>
         <Metric
           label="Total products"
           value={String(products.length)}
-          note={`${products.filter((p) => p.quantity > 0).length} currently available`}
+          note={`${inStockCount} currently available`}
         />
         <Metric
           label="Inventory value"
@@ -256,43 +706,61 @@ function Overview({ data, setPage }: { data: StoreData; setPage: (page: Page) =>
         <section className="panel chart-panel">
           <div className="panel-head">
             <div>
-              <h2>Inventory value trend</h2>
-              <p>Estimated value over the last seven periods</p>
+              <h2>Stock movement activity</h2>
+              <p>Recorded incoming and outgoing units by movement date</p>
             </div>
-            <span className="subtle-tag">Last 7 months</span>
+            <span className="subtle-tag">
+              {activityBuckets.length
+                ? `Last ${activityBuckets.length} active ${activityBuckets.length === 1 ? "day" : "days"}`
+                : "No activity"}
+            </span>
           </div>
-          <div className="value-label">
-            <strong>{money(value, settings.currency)}</strong>
-            <span>+8.4% period change</span>
-          </div>
-          <div className="line-chart" aria-label="Inventory value trend">
-            <svg viewBox="0 0 700 180" preserveAspectRatio="none">
-              <defs>
-                <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
-                  <stop stopColor="#1b59f8" stopOpacity=".18" />
-                  <stop offset="1" stopColor="#1b59f8" stopOpacity="0" />
-                </linearGradient>
-              </defs>
-              <path className="gridline" d="M0 25H700M0 75H700M0 125H700M0 175H700" />
-              <path
-                className="area"
-                d={`M0,${180 - (trend[0] / value) * 130} ${trend.map((v, i) => `L${i * 116.6},${180 - (v / value) * 130}`).join(" ")} L700,180 L0,180Z`}
-              />
-              <path
-                className="trend-line"
-                d={`M0,${180 - (trend[0] / value) * 130} ${trend.map((v, i) => `L${i * 116.6},${180 - (v / value) * 130}`).join(" ")}`}
-              />
-            </svg>
-            <div className="axis">
-              <span>Nov</span>
-              <span>Dec</span>
-              <span>Jan</span>
-              <span>Feb</span>
-              <span>Mar</span>
-              <span>Apr</span>
-              <span>May</span>
-            </div>
-          </div>
+          {activityBuckets.length > 0 && maxBucketUnits > 0 ? (
+            <>
+              <div className="value-label">
+                <strong>{recentVolume} units moved</strong>
+                <span>
+                  {recentIncoming} incoming · {recentOutgoing} outgoing
+                </span>
+              </div>
+              <div className="line-chart" aria-label="Stock movement activity">
+                <div className="activity-bars">
+                  {activityBuckets.map((bucket) => {
+                    const inHeight = maxBucketUnits > 0 ? (bucket.incoming / maxBucketUnits) * 100 : 0;
+                    const outHeight =
+                      maxBucketUnits > 0 ? (bucket.outgoing / maxBucketUnits) * 100 : 0;
+                    return (
+                      <div className="activity-col" key={bucket.dayKey}>
+                        <div className="activity-pair">
+                          <span
+                            className="activity-bar incoming"
+                            style={{ height: `${inHeight}%` }}
+                            title={`${bucket.label}: ${bucket.incoming} incoming`}
+                          />
+                          <span
+                            className="activity-bar outgoing"
+                            style={{ height: `${outHeight}%` }}
+                            title={`${bucket.label}: ${bucket.outgoing} outgoing`}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="axis">
+                  {activityBuckets.map((bucket) => (
+                    <span key={bucket.dayKey}>{bucket.label}</span>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : (
+            <Empty
+              compact
+              title="No movement activity yet"
+              text="Historical inventory data will appear as the workspace accumulates incoming receipts and outgoing dispatches."
+            />
+          )}
         </section>
         <section className="panel">
           <div className="panel-head">
@@ -301,45 +769,38 @@ function Overview({ data, setPage }: { data: StoreData; setPage: (page: Page) =>
               <p>Cost value distribution</p>
             </div>
           </div>
-          <div className="distribution">
-            {categoryValues.map((category, index) => (
-              <div className="distribution-row" key={category.id}>
-                <div>
-                  <span>
-                    <i
-                      style={{
-                        background: [
-                          "#1b59f8",
-                          "#39cf98",
-                          "#f3a73a",
-                          "#7459d9",
-                          "#ee6676",
-                          "#58a6a6",
-                        ][index],
-                      }}
-                    />
-                    {category.name}
-                  </span>
-                  <strong>{money(category.value, settings.currency)}</strong>
-                </div>
-                <div className="progress">
-                  <i
-                    style={{
-                      width: `${(category.value / maxCategory) * 100}%`,
-                      background: [
-                        "#1b59f8",
-                        "#39cf98",
-                        "#f3a73a",
-                        "#7459d9",
-                        "#ee6676",
-                        "#58a6a6",
-                      ][index],
-                    }}
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
+          {products.length > 0 && categoryValues.length > 0 ? (
+            <div className="distribution">
+              {categoryValues.map((category, index) => {
+                const color = categoryColors[index % categoryColors.length];
+                const barWidth = maxCategory > 0 ? Math.max(0, (category.value / maxCategory) * 100) : 0;
+                return (
+                  <div className="distribution-row" key={category.id}>
+                    <div>
+                      <span>
+                        <i style={{ background: color }} />
+                        {category.name}
+                      </span>
+                      <strong>{money(category.value, settings.currency)}</strong>
+                    </div>
+                    <div className="progress">
+                      <i style={{ width: `${barWidth}%`, background: color }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <Empty
+              compact
+              title={products.length === 0 ? "No products in inventory" : "No categories available"}
+              text={
+                products.length === 0
+                  ? "Add products to see how inventory value is distributed across categories."
+                  : "Create a category to view inventory valuation distribution."
+              }
+            />
+          )}
         </section>
         <section className="panel attention">
           <div className="panel-head">
@@ -347,27 +808,39 @@ function Overview({ data, setPage }: { data: StoreData; setPage: (page: Page) =>
               <h2>Needs attention</h2>
               <p>Products at or below reorder level</p>
             </div>
-            <button className="text-button" onClick={() => setPage("inventory")}>
+            <button type="button" className="text-button" onClick={() => setPage("inventory")}>
               View inventory <Icon name="chevron" />
             </button>
           </div>
-          <div className="attention-list">
-            {[...out, ...low].slice(0, 5).map((product) => (
-              <button key={product.id} onClick={() => setPage("inventory")}>
-                <div className="product-monogram">{product.name.slice(0, 2).toUpperCase()}</div>
-                <span>
-                  <strong>{product.name}</strong>
-                  <small>
-                    {product.sku} · Reorder at {product.reorderLevel}
-                  </small>
-                </span>
-                <span className="attention-qty">
-                  <strong>{product.quantity}</strong>
-                  <small>available</small>
-                </span>
-              </button>
-            ))}
-          </div>
+          {attentionItems.length ? (
+            <div className="attention-list">
+              {attentionItems.slice(0, 5).map((product) => (
+                <button type="button" key={product.id} onClick={() => setPage("inventory")}>
+                  <div className="product-monogram">{monogram(product.name)}</div>
+                  <span>
+                    <strong>{product.name}</strong>
+                    <small>
+                      {product.sku} · Reorder at {product.reorderLevel}
+                    </small>
+                  </span>
+                  <span className="attention-qty">
+                    <strong>{product.quantity}</strong>
+                    <small>available</small>
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <Empty
+              compact
+              title={products.length ? "Stock levels healthy" : "No products require attention"}
+              text={
+                products.length
+                  ? "No products are currently at or below their reorder level."
+                  : "Add products to monitor low and out-of-stock reorder thresholds."
+              }
+            />
+          )}
         </section>
         <section className="panel recent">
           <div className="panel-head">
@@ -375,43 +848,61 @@ function Overview({ data, setPage }: { data: StoreData; setPage: (page: Page) =>
               <h2>Recent movements</h2>
               <p>Latest inventory activity</p>
             </div>
-            <button className="text-button" onClick={() => setPage("movements")}>
+            <button type="button" className="text-button" onClick={() => setPage("movements")}>
               View all <Icon name="chevron" />
             </button>
           </div>
-          <div className="movement-compact">
-            {movements.slice(0, 5).map((movement) => {
-              const product = products.find((p) => p.id === movement.productId)!;
-              return (
-                <div key={movement.id}>
-                  <div className={`movement-icon ${movement.type}`}>
-                    <Icon
-                      name={
-                        movement.type === "incoming"
-                          ? "arrowUp"
-                          : movement.type === "outgoing"
-                            ? "download"
-                            : "movements"
-                      }
-                    />
+          {movements.length ? (
+            <div className="movement-compact">
+              {movements.slice(0, 5).map((movement) => {
+                const product = products.find((p) => p.id === movement.productId);
+                const productName = product?.name ?? "Unknown product";
+                return (
+                  <div key={movement.id}>
+                    <div className={`movement-icon ${movement.type}`}>
+                      <Icon
+                        name={
+                          movement.type === "incoming"
+                            ? "arrowUp"
+                            : movement.type === "outgoing"
+                              ? "download"
+                              : "movements"
+                        }
+                      />
+                    </div>
+                    <span>
+                      <strong>{productName}</strong>
+                      <small>{movement.notes}</small>
+                    </span>
+                    <span className="movement-meta">
+                      <strong>
+                        {movement.type === "outgoing" ? "−" : movement.type === "incoming" ? "+" : ""}
+                        {Math.abs(movement.quantity)}
+                      </strong>
+                      <small>{dateTime(movement.date)}</small>
+                    </span>
                   </div>
-                  <span>
-                    <strong>{product.name}</strong>
-                    <small>{movement.notes}</small>
-                  </span>
-                  <span className="movement-meta">
-                    <strong>
-                      {movement.type === "outgoing" ? "−" : movement.type === "incoming" ? "+" : ""}
-                      {Math.abs(movement.quantity)}
-                    </strong>
-                    <small>{dateTime(movement.date)}</small>
-                  </span>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          ) : (
+            <Empty
+              compact
+              title="No recent movements"
+              text="Stock receipts, dispatches, and adjustments will appear here."
+            />
+          )}
         </section>
       </div>
+      {creating && (
+        <ProductForm
+          key="overview-new"
+          categories={categories}
+          products={products}
+          onSave={saveNewProduct}
+          onClose={() => setCreating(false)}
+        />
+      )}
     </>
   );
 }
@@ -458,6 +949,10 @@ function ProductForm({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const update = (key: keyof ProductDraft, value: string | number) =>
     setDraft((current) => ({ ...current, [key]: value }));
+  const updateNumeric = (key: "reorderLevel" | "unitCost" | "sellingPrice" | "quantity", raw: string) => {
+    const parsed = Number(raw);
+    update(key, Number.isFinite(parsed) ? parsed : 0);
+  };
   const submit = (event: FormEvent) => {
     event.preventDefault();
     const next: Record<string, string> = {};
@@ -469,7 +964,7 @@ function ProductForm({
       )
     )
       next.sku = "This SKU is already in use.";
-    if (!draft.categoryId) next.categoryId = "Select a category.";
+    if (categories.length > 0 && !draft.categoryId) next.categoryId = "Select a category.";
     if (draft.unitCost < 0 || draft.sellingPrice < 0) next.pricing = "Prices cannot be negative.";
     if (draft.quantity < 0 || draft.reorderLevel < 0)
       next.stock = "Stock values cannot be negative.";
@@ -480,7 +975,7 @@ function ProductForm({
   return (
     <Modal
       title={product ? "Edit product" : "Add product"}
-      subtitle="Product details are stored locally in this demo."
+      subtitle="Product details are stored locally in this workspace."
       onClose={onClose}
       size="wide"
     >
@@ -503,6 +998,7 @@ function ProductForm({
           </Field>
           <Field label="Category" error={errors.categoryId}>
             <select value={draft.categoryId} onChange={(e) => update("categoryId", e.target.value)}>
+              {!categories.length && <option value="">Uncategorized</option>}
               {categories.map((category) => (
                 <option value={category.id} key={category.id}>
                   {category.name}
@@ -515,7 +1011,7 @@ function ProductForm({
               type="number"
               min="0"
               value={draft.reorderLevel}
-              onChange={(e) => update("reorderLevel", Number(e.target.value))}
+              onChange={(e) => updateNumeric("reorderLevel", e.target.value)}
             />
           </Field>
           <Field label="Unit cost" error={errors.pricing}>
@@ -524,7 +1020,7 @@ function ProductForm({
               min="0"
               step=".01"
               value={draft.unitCost}
-              onChange={(e) => update("unitCost", Number(e.target.value))}
+              onChange={(e) => updateNumeric("unitCost", e.target.value)}
             />
           </Field>
           <Field label="Selling price">
@@ -533,7 +1029,7 @@ function ProductForm({
               min="0"
               step=".01"
               value={draft.sellingPrice}
-              onChange={(e) => update("sellingPrice", Number(e.target.value))}
+              onChange={(e) => updateNumeric("sellingPrice", e.target.value)}
             />
           </Field>
           <Field label="Available quantity" error={errors.stock}>
@@ -541,7 +1037,7 @@ function ProductForm({
               type="number"
               min="0"
               value={draft.quantity}
-              onChange={(e) => update("quantity", Number(e.target.value))}
+              onChange={(e) => updateNumeric("quantity", e.target.value)}
               disabled={Boolean(product)}
             />
           </Field>
@@ -582,7 +1078,7 @@ function ProductDetail({
   return (
     <Modal title="Product details" onClose={onClose}>
       <div className="detail-hero">
-        <div className="product-monogram large">{product.name.slice(0, 2).toUpperCase()}</div>
+        <div className="product-monogram large">{monogram(product.name)}</div>
         <div>
           <h3>{product.name}</h3>
           <p>{product.sku}</p>
@@ -592,7 +1088,7 @@ function ProductDetail({
       <dl className="details">
         <div>
           <dt>Category</dt>
-          <dd>{category?.name}</dd>
+          <dd>{category?.name ?? "Uncategorized"}</dd>
         </div>
         <div>
           <dt>Available</dt>
@@ -649,9 +1145,13 @@ function ProductsPage({
   const [status, setStatus] = useState("all");
   const [sort, setSort] = useState("updated");
   const [page, setPage] = useState(1);
-  const [editing, setEditing] = useState<Product | "new" | null>(null);
-  const [detail, setDetail] = useState<Product | null>(null);
-  const [deleting, setDeleting] = useState<Product | null>(null);
+  const [dialog, setDialog] = useState<
+    | { type: "detail"; product: Product }
+    | { type: "create" }
+    | { type: "edit"; product: Product }
+    | { type: "delete"; product: Product }
+    | null
+  >(null);
   const perPage = 8;
   const filtered = useMemo(
     () =>
@@ -675,9 +1175,11 @@ function ProductsPage({
   useEffect(() => setPage(1), [query, category, status]);
   const visible = filtered.slice((page - 1) * perPage, page * perPage);
   const save = (draft: ProductDraft) => {
+    const isNew = dialog?.type === "create";
+    const editingId = dialog?.type === "edit" ? dialog.product.id : null;
     const now = new Date().toISOString();
     setData((current) =>
-      editing === "new"
+      isNew
         ? {
             ...current,
             products: [
@@ -688,37 +1190,36 @@ function ProductsPage({
         : {
             ...current,
             products: current.products.map((product) =>
-              product.id === (editing as Product).id
+              product.id === editingId
                 ? { ...product, ...draft, updatedAt: now }
                 : product,
             ),
           },
     );
-    setEditing(null);
-    setDetail(null);
+    setDialog(null);
     notify(
-      editing === "new"
-        ? "Product added to the local catalogue."
-        : "Product changes saved locally.",
+      isNew
+        ? "Product added to the catalogue."
+        : "Product changes saved.",
     );
   };
   const remove = () => {
-    if (!deleting) return;
+    if (dialog?.type !== "delete") return;
+    const targetId = dialog.product.id;
     setData((current) => ({
       ...current,
-      products: current.products.filter((product) => product.id !== deleting.id),
-      movements: current.movements.filter((movement) => movement.productId !== deleting.id),
+      products: current.products.filter((product) => product.id !== targetId),
+      movements: current.movements.filter((movement) => movement.productId !== targetId),
     }));
-    setDeleting(null);
-    setDetail(null);
-    notify("Product deleted from the local demo.");
+    setDialog(null);
+    notify("Product deleted from the workspace.");
   };
   return (
     <>
       <PageHeader
         page="products"
         action={
-          <Button icon="plus" onClick={() => setEditing("new")}>
+          <Button icon="plus" onClick={() => setDialog({ type: "create" })}>
             Add product
           </Button>
         }
@@ -780,12 +1281,21 @@ function ProductsPage({
                 </thead>
                 <tbody>
                   {visible.map((product) => (
-                    <tr key={product.id} onClick={() => setDetail(product)}>
+                    <tr
+                      key={product.id}
+                      tabIndex={0}
+                      aria-label={`View details for ${product.name}`}
+                      onClick={() => setDialog({ type: "detail", product })}
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                          e.preventDefault();
+                          setDialog({ type: "detail", product });
+                        }
+                      }}
+                    >
                       <td>
                         <div className="product-cell">
-                          <div className="product-monogram">
-                            {product.name.slice(0, 2).toUpperCase()}
-                          </div>
+                          <div className="product-monogram">{monogram(product.name)}</div>
                           <span>
                             <strong>{product.name}</strong>
                             <small>{product.sku}</small>
@@ -793,7 +1303,8 @@ function ProductsPage({
                         </div>
                       </td>
                       <td>
-                        {data.categories.find((item) => item.id === product.categoryId)?.name}
+                        {data.categories.find((item) => item.id === product.categoryId)?.name ??
+                          "Uncategorized"}
                       </td>
                       <td>{money(product.unitCost, data.settings.currency)}</td>
                       <td>{money(product.sellingPrice, data.settings.currency)}</td>
@@ -807,19 +1318,23 @@ function ProductsPage({
                       <td>
                         <div className="row-actions">
                           <button
+                            type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setEditing(product);
+                              setDialog({ type: "edit", product });
                             }}
+                            onKeyDown={(e) => e.stopPropagation()}
                             aria-label={`Edit ${product.name}`}
                           >
                             <Icon name="edit" />
                           </button>
                           <button
+                            type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setDeleting(product);
+                              setDialog({ type: "delete", product });
                             }}
+                            onKeyDown={(e) => e.stopPropagation()}
                             aria-label={`Delete ${product.name}`}
                           >
                             <Icon name="trash" />
@@ -858,41 +1373,49 @@ function ProductsPage({
             </div>
           </>
         ) : (
-          <Empty title="No products found" text="Try adjusting your search or filters." />
+          <Empty
+            title={data.products.length ? "No products found" : "No products yet"}
+            text={
+              data.products.length
+                ? "Try adjusting your search or filters."
+                : "Add your first product to start building your catalogue."
+            }
+          />
         )}
       </section>
-      {editing && (
+      {(dialog?.type === "create" || dialog?.type === "edit") && (
         <ProductForm
-          product={editing === "new" ? undefined : editing}
+          key={dialog.type === "edit" ? dialog.product.id : "new"}
+          product={dialog.type === "edit" ? dialog.product : undefined}
           categories={data.categories}
           products={data.products}
           onSave={save}
-          onClose={() => setEditing(null)}
+          onClose={() => setDialog(null)}
         />
       )}
-      {detail && (
+      {dialog?.type === "detail" && (
         <ProductDetail
-          product={detail}
-          category={data.categories.find((c) => c.id === detail.categoryId)}
+          product={dialog.product}
+          category={data.categories.find((c) => c.id === dialog.product.categoryId)}
           currency={data.settings.currency}
-          onEdit={() => setEditing(detail)}
-          onDelete={() => setDeleting(detail)}
-          onClose={() => setDetail(null)}
+          onEdit={() => setDialog({ type: "edit", product: dialog.product })}
+          onDelete={() => setDialog({ type: "delete", product: dialog.product })}
+          onClose={() => setDialog(null)}
         />
       )}
-      {deleting && (
+      {dialog?.type === "delete" && (
         <Modal
           title="Delete product?"
-          subtitle="This removes the product and its movement history from this local demo."
-          onClose={() => setDeleting(null)}
+          subtitle="This removes the product and its movement history from this workspace."
+          onClose={() => setDialog(null)}
         >
           <div className="confirm-copy">
-            <strong>{deleting.name}</strong>
+            <strong>{dialog.product.name}</strong>
             <p>This action cannot be undone.</p>
           </div>
           <footer className="modal-actions">
             <span />
-            <Button variant="secondary" onClick={() => setDeleting(null)}>
+            <Button variant="secondary" onClick={() => setDialog(null)}>
               Cancel
             </Button>
             <Button variant="danger" onClick={remove}>
@@ -943,7 +1466,7 @@ function StockModal({
     >
       <form className="modal-form" onSubmit={submit}>
         <div className="segmented">
-          {(["incoming", "outgoing", "adjustment"] as MovementType[]).map((item) => (
+          {(["incoming", "outgoing", "adjustment"] satisfies MovementType[]).map((item) => (
             <button
               type="button"
               className={type === item ? "active" : ""}
@@ -962,7 +1485,10 @@ function StockModal({
             type="number"
             min="0"
             value={quantity}
-            onChange={(e) => setQuantity(Number(e.target.value))}
+            onChange={(e) => {
+              const parsed = Number(e.target.value);
+              setQuantity(Number.isFinite(parsed) ? parsed : 0);
+            }}
             autoFocus
           />
         </Field>
@@ -1005,11 +1531,24 @@ function InventoryPage({
   const [filter, setFilter] = useState("all");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<Product | null>(null);
+  const [creating, setCreating] = useState(false);
   const filtered = data.products.filter(
     (product) =>
       (!query || `${product.name} ${product.sku}`.toLowerCase().includes(query.toLowerCase())) &&
       (filter === "all" || statusClass(stockStatus(product)) === filter),
   );
+  const saveNewProduct = (draft: ProductDraft) => {
+    const now = new Date().toISOString();
+    setData((current) => ({
+      ...current,
+      products: [
+        { ...draft, id: `prod-${Date.now()}`, createdAt: now, updatedAt: now },
+        ...current.products,
+      ],
+    }));
+    setCreating(false);
+    notify("Product added to the catalogue.");
+  };
   const adjust = (type: MovementType, amount: number, notes: string, target?: number) => {
     if (!selected) return;
     const previous = selected.quantity;
@@ -1041,18 +1580,26 @@ function InventoryPage({
     setSelected(null);
     notify(`Stock updated to ${updated} units and movement recorded.`);
   };
-  const low = data.products.filter((p) => p.quantity > 0 && p.quantity <= p.reorderLevel).length;
-  const out = data.products.filter((p) => p.quantity === 0).length;
+  const low = data.products.filter(isLowStock).length;
+  const out = data.products.filter(isOutOfStock).length;
   return (
     <>
-      <PageHeader page="inventory" />
+      <PageHeader
+        page="inventory"
+        action={<ExportMenu data={data} notify={notify} />}
+      />
       <div className="inventory-summary">
-        <button className={filter === "all" ? "active" : ""} onClick={() => setFilter("all")}>
+        <button
+          type="button"
+          className={filter === "all" ? "active" : ""}
+          onClick={() => setFilter("all")}
+        >
           <span>All inventory</span>
           <strong>{data.products.reduce((s, p) => s + p.quantity, 0)}</strong>
           <small>units on hand</small>
         </button>
         <button
+          type="button"
           className={filter === "low-stock" ? "active" : ""}
           onClick={() => setFilter("low-stock")}
         >
@@ -1061,6 +1608,7 @@ function InventoryPage({
           <small>products to review</small>
         </button>
         <button
+          type="button"
           className={filter === "out-of-stock" ? "active" : ""}
           onClick={() => setFilter("out-of-stock")}
         >
@@ -1074,6 +1622,7 @@ function InventoryPage({
           <div className="search">
             <Icon name="search" />
             <input
+              aria-label="Search inventory"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search inventory"
@@ -1081,61 +1630,89 @@ function InventoryPage({
           </div>
           <span className="toolbar-note">Select a product to record a stock change</span>
         </div>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Product</th>
-                <th>Category</th>
-                <th>Available</th>
-                <th>Reorder level</th>
-                <th>Stock position</th>
-                <th>Status</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((product) => (
-                <tr key={product.id}>
-                  <td>
-                    <div className="product-cell">
-                      <div className="product-monogram">
-                        {product.name.slice(0, 2).toUpperCase()}
-                      </div>
-                      <span>
-                        <strong>{product.name}</strong>
-                        <small>{product.sku}</small>
-                      </span>
-                    </div>
-                  </td>
-                  <td>{data.categories.find((c) => c.id === product.categoryId)?.name}</td>
-                  <td className="quantity-cell">{product.quantity}</td>
-                  <td>{product.reorderLevel}</td>
-                  <td>
-                    <div className="stock-bar">
-                      <i
-                        style={{
-                          width: `${Math.min(100, (product.quantity / Math.max(product.reorderLevel * 2, 1)) * 100)}%`,
-                        }}
-                      />
-                    </div>
-                  </td>
-                  <td>
-                    <Status product={product} />
-                  </td>
-                  <td>
-                    <Button variant="secondary" onClick={() => setSelected(product)}>
-                      Update stock
-                    </Button>
-                  </td>
+        {filtered.length ? (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Product</th>
+                  <th>Category</th>
+                  <th>Available</th>
+                  <th>Reorder level</th>
+                  <th>Stock position</th>
+                  <th>Status</th>
+                  <th />
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {filtered.map((product) => (
+                  <tr key={product.id}>
+                    <td>
+                      <div className="product-cell">
+                        <div className="product-monogram">{monogram(product.name)}</div>
+                        <span>
+                          <strong>{product.name}</strong>
+                          <small>{product.sku}</small>
+                        </span>
+                      </div>
+                    </td>
+                    <td>
+                      {data.categories.find((c) => c.id === product.categoryId)?.name ??
+                        "Uncategorized"}
+                    </td>
+                    <td className="quantity-cell">{product.quantity}</td>
+                    <td>{product.reorderLevel}</td>
+                    <td>
+                      <div className="stock-bar">
+                        <i
+                          style={{
+                            width: `${Math.min(100, Math.max(0, (product.quantity / Math.max(product.reorderLevel * 2, 1)) * 100))}%`,
+                          }}
+                        />
+                      </div>
+                    </td>
+                    <td>
+                      <Status product={product} />
+                    </td>
+                    <td>
+                      <Button variant="secondary" onClick={() => setSelected(product)}>
+                        Update stock
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <Empty
+            title={data.products.length ? "No matching inventory items" : "No inventory items yet"}
+            text={
+              data.products.length
+                ? "Try adjusting your search or selecting a different stock filter."
+                : "Add your first product to monitor stock levels and record quantity changes."
+            }
+            action={
+              !data.products.length ? (
+                <Button icon="plus" onClick={() => setCreating(true)}>
+                  Add product
+                </Button>
+              ) : undefined
+            }
+          />
+        )}
       </section>
       {selected && (
         <StockModal product={selected} onClose={() => setSelected(null)} onSave={adjust} />
+      )}
+      {creating && (
+        <ProductForm
+          key="inventory-new"
+          categories={data.categories}
+          products={data.products}
+          onSave={saveNewProduct}
+          onClose={() => setCreating(false)}
+        />
       )}
     </>
   );
@@ -1163,9 +1740,10 @@ function CategoriesPage({
   const save = (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return setError("Enter a category name.");
+    const editingId = modal && modal !== "new" ? modal.id : null;
     if (
       data.categories.some(
-        (c) => c.name.toLowerCase() === name.toLowerCase() && c.id !== (modal as Category)?.id,
+        (c) => c.name.toLowerCase() === name.trim().toLowerCase() && c.id !== editingId,
       )
     )
       return setError("A category with this name already exists.");
@@ -1181,7 +1759,7 @@ function CategoriesPage({
         : {
             ...current,
             categories: current.categories.map((c) =>
-              c.id === (modal as Category).id
+              c.id === editingId
                 ? { ...c, name: name.trim(), description: description.trim() }
                 : c,
             ),
@@ -1214,33 +1792,50 @@ function CategoriesPage({
         }
       />
       <section className="category-list panel">
-        <div className="category-row header">
-          <span>Category</span>
-          <span>Description</span>
-          <span>Products</span>
-          <span />
-        </div>
-        {data.categories.map((category) => {
-          const count = data.products.filter((p) => p.categoryId === category.id).length;
-          return (
-            <div className="category-row" key={category.id}>
-              <span>
-                <i>{category.name.slice(0, 2).toUpperCase()}</i>
-                <strong>{category.name}</strong>
-              </span>
-              <p>{category.description}</p>
-              <span className="category-count">{count} products</span>
-              <div className="row-actions">
-                <button onClick={() => open(category)} aria-label={`Edit ${category.name}`}>
-                  <Icon name="edit" />
-                </button>
-                <button onClick={() => remove(category)} aria-label={`Delete ${category.name}`}>
-                  <Icon name="trash" />
-                </button>
-              </div>
+        {data.categories.length ? (
+          <>
+            <div className="category-row header">
+              <span>Category</span>
+              <span>Description</span>
+              <span>Products</span>
+              <span />
             </div>
-          );
-        })}
+            {data.categories.map((category) => {
+              const count = data.products.filter((p) => p.categoryId === category.id).length;
+              return (
+                <div className="category-row" key={category.id}>
+                  <span>
+                    <i>{monogram(category.name)}</i>
+                    <strong>{category.name}</strong>
+                  </span>
+                  <p>{category.description}</p>
+                  <span className="category-count">{count} products</span>
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      onClick={() => open(category)}
+                      aria-label={`Edit ${category.name}`}
+                    >
+                      <Icon name="edit" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => remove(category)}
+                      aria-label={`Delete ${category.name}`}
+                    >
+                      <Icon name="trash" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </>
+        ) : (
+          <Empty
+            title="No categories yet"
+            text="Create your first category using New category to keep your product catalogue organized."
+          />
+        )}
       </section>
       {modal && (
         <Modal
@@ -1282,13 +1877,21 @@ function MovementsPage({ data }: { data: StoreData }) {
       <PageHeader page="movements" />
       <section className="table-panel">
         <div className="toolbar">
-          <select value={type} onChange={(e) => setType(e.target.value)}>
+          <select
+            aria-label="Filter by movement type"
+            value={type}
+            onChange={(e) => setType(e.target.value)}
+          >
             <option value="all">All movement types</option>
             <option value="incoming">Incoming</option>
             <option value="outgoing">Outgoing</option>
             <option value="adjustment">Adjustment</option>
           </select>
-          <select value={productId} onChange={(e) => setProductId(e.target.value)}>
+          <select
+            aria-label="Filter by product"
+            value={productId}
+            onChange={(e) => setProductId(e.target.value)}
+          >
             <option value="all">All products</option>
             {data.products.map((p) => (
               <option value={p.id} key={p.id}>
@@ -1296,7 +1899,11 @@ function MovementsPage({ data }: { data: StoreData }) {
               </option>
             ))}
           </select>
-          <select value={range} onChange={(e) => setRange(e.target.value)}>
+          <select
+            aria-label="Filter by date range"
+            value={range}
+            onChange={(e) => setRange(e.target.value)}
+          >
             <option value="all">All dates</option>
             <option value="7">Last 7 days</option>
             <option value="30">Last 30 days</option>
@@ -1321,39 +1928,36 @@ function MovementsPage({ data }: { data: StoreData }) {
               <tbody>
                 {filtered.map((movement) => {
                   const product = data.products.find((p) => p.id === movement.productId);
+                  const productName = product?.name ?? "Unknown product";
                   return (
-                    product && (
-                      <tr key={movement.id}>
-                        <td>
-                          <div className="product-cell">
-                            <div className="product-monogram">
-                              {product.name.slice(0, 2).toUpperCase()}
-                            </div>
-                            <span>
-                              <strong>{product.name}</strong>
-                              <small>{product.sku}</small>
-                            </span>
-                          </div>
-                        </td>
-                        <td>
-                          <span className={`movement-type ${movement.type}`}>{movement.type}</span>
-                        </td>
-                        <td>
-                          <strong>
-                            {movement.type === "outgoing"
-                              ? "−"
-                              : movement.type === "incoming"
-                                ? "+"
-                                : ""}
-                            {Math.abs(movement.quantity)}
-                          </strong>
-                        </td>
-                        <td>{movement.previousStock}</td>
-                        <td>{movement.updatedStock}</td>
-                        <td>{dateTime(movement.date)}</td>
-                        <td className="notes-cell">{movement.notes}</td>
-                      </tr>
-                    )
+                    <tr key={movement.id}>
+                      <td>
+                        <div className="product-cell">
+                          <div className="product-monogram">{monogram(productName)}</div>
+                          <span>
+                            <strong>{productName}</strong>
+                            <small>{product?.sku ?? "Missing SKU"}</small>
+                          </span>
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`movement-type ${movement.type}`}>{movement.type}</span>
+                      </td>
+                      <td>
+                        <strong>
+                          {movement.type === "outgoing"
+                            ? "−"
+                            : movement.type === "incoming"
+                              ? "+"
+                              : ""}
+                          {Math.abs(movement.quantity)}
+                        </strong>
+                      </td>
+                      <td>{movement.previousStock}</td>
+                      <td>{movement.updatedStock}</td>
+                      <td>{dateTime(movement.date)}</td>
+                      <td className="notes-cell">{movement.notes}</td>
+                    </tr>
                   );
                 })}
               </tbody>
@@ -1361,8 +1965,12 @@ function MovementsPage({ data }: { data: StoreData }) {
           </div>
         ) : (
           <Empty
-            title="No movements found"
-            text="Adjust the filters to see more inventory activity."
+            title={data.movements.length ? "No movements found" : "No stock movements yet"}
+            text={
+              data.movements.length
+                ? "Adjust the filters to see more inventory activity."
+                : "Record stock changes on the Inventory page to build an activity log."
+            }
           />
         )}
       </section>
@@ -1388,42 +1996,28 @@ function ReportsPage({
   const outgoing = filtered
     .filter((m) => m.type === "outgoing")
     .reduce((sum, m) => sum + Math.abs(m.quantity), 0);
-  const exportCsv = () => {
-    const rows = [
-      ["Product", "SKU", "Category", "Unit cost", "Available", "Stock value", "Status"],
-      ...data.products.map((p) => [
-        p.name,
-        p.sku,
-        data.categories.find((c) => c.id === p.categoryId)?.name || "",
-        p.unitCost,
-        p.quantity,
-        (p.unitCost * p.quantity).toFixed(2),
-        stockStatus(p),
-      ]),
-    ];
-    const csv = rows
-      .map((row) => row.map((cell) => `"${String(cell).replaceAll('"', '""')}"`).join(","))
-      .join("\n");
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-    link.download = "stockroom-inventory-report.csv";
-    link.click();
-    URL.revokeObjectURL(link.href);
-    notify("CSV report exported.");
-  };
+  const totalMoved = incoming + outgoing;
+  const incomingPct = totalMoved > 0 ? (incoming / totalMoved) * 100 : 0;
+  const lowProducts = data.products.filter(isLowStock);
+  const outProducts = data.products.filter(isOutOfStock);
+  const attentionProducts = [...outProducts, ...lowProducts];
+  const categoryUnits = data.categories.map((category) => ({
+    ...category,
+    units: data.products
+      .filter((p) => p.categoryId === category.id)
+      .reduce((s, p) => s + p.quantity, 0),
+  }));
+  const maxCategoryUnits = categoryUnits.reduce((max, c) => Math.max(max, c.units), 0);
+
   return (
     <>
       <PageHeader
         page="reports"
-        action={
-          <Button variant="secondary" icon="download" onClick={exportCsv}>
-            Export CSV
-          </Button>
-        }
+        action={<ExportMenu data={data} notify={notify} />}
       />
       <div className="report-filter">
         <span>Reporting period</span>
-        <select value={range} onChange={(e) => setRange(e.target.value)}>
+        <select aria-label="Reporting period" value={range} onChange={(e) => setRange(e.target.value)}>
           <option value="all">All time</option>
           <option value="7">Last 7 days</option>
           <option value="30">Last 30 days</option>
@@ -1450,102 +2044,127 @@ function ReportsPage({
         />
         <Metric
           label="Low-stock items"
-          value={String(data.products.filter((p) => p.quantity <= p.reorderLevel).length)}
-          note="Including out of stock"
+          value={String(lowProducts.length)}
+          note={`${outProducts.length} out of stock`}
           tone="red"
         />
       </section>
-      <div className="reports-grid">
-        <section className="panel">
-          <div className="panel-head">
-            <div>
-              <h2>Inventory distribution</h2>
-              <p>Units on hand by category</p>
-            </div>
-          </div>
-          <div className="bar-report">
-            {data.categories.map((category) => {
-              const units = data.products
-                .filter((p) => p.categoryId === category.id)
-                .reduce((s, p) => s + p.quantity, 0);
-              const max = Math.max(
-                ...data.categories.map((c) =>
-                  data.products
-                    .filter((p) => p.categoryId === c.id)
-                    .reduce((s, p) => s + p.quantity, 0),
-                ),
-              );
-              return (
-                <div key={category.id}>
-                  <span>{category.name}</span>
-                  <div>
-                    <i style={{ width: `${(units / max) * 100}%` }} />
-                  </div>
-                  <strong>{units}</strong>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-        <section className="panel">
-          <div className="panel-head">
-            <div>
-              <h2>Stock movement summary</h2>
-              <p>Activity in the selected period</p>
-            </div>
-          </div>
-          <div className="movement-summary">
-            <div
-              className="donut"
-              style={{
-                background: `conic-gradient(#1b59f8 0 ${(incoming / Math.max(incoming + outgoing, 1)) * 100}%, #ff9166 0)`,
-              }}
-            >
-              <span>
-                <strong>{incoming + outgoing}</strong>
-                <small>units moved</small>
-              </span>
-            </div>
-            <div>
-              <p>
-                <i className="incoming" />
-                Incoming <strong>{incoming}</strong>
-              </p>
-              <p>
-                <i className="outgoing" />
-                Outgoing <strong>{outgoing}</strong>
-              </p>
-              <p>
-                <i className="adjustment" />
-                Adjustments{" "}
-                <strong>{filtered.filter((m) => m.type === "adjustment").length}</strong>
-              </p>
-            </div>
-          </div>
-        </section>
-        <section className="panel low-report">
-          <div className="panel-head">
-            <div>
-              <h2>Low-stock overview</h2>
-              <p>Current products requiring action</p>
-            </div>
-          </div>
-          {data.products
-            .filter((p) => p.quantity <= p.reorderLevel)
-            .map((p) => (
-              <div key={p.id}>
-                <span>
-                  <strong>{p.name}</strong>
-                  <small>{p.sku}</small>
-                </span>
-                <Status product={p} />
-                <b>
-                  {p.quantity} / {p.reorderLevel}
-                </b>
+      {data.products.length ? (
+        <div className="reports-grid">
+          <section className="panel">
+            <div className="panel-head">
+              <div>
+                <h2>Inventory distribution</h2>
+                <p>Units on hand by category</p>
               </div>
-            ))}
+            </div>
+            {categoryUnits.length ? (
+              <div className="bar-report">
+                {categoryUnits.map((category) => {
+                  const barWidth = maxCategoryUnits > 0 ? (category.units / maxCategoryUnits) * 100 : 0;
+                  return (
+                    <div key={category.id}>
+                      <span>{category.name}</span>
+                      <div>
+                        <i style={{ width: `${barWidth}%` }} />
+                      </div>
+                      <strong>{category.units}</strong>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <Empty
+                compact
+                title="No categories available"
+                text="Create a category to view unit distribution."
+              />
+            )}
+          </section>
+          <section className="panel">
+            <div className="panel-head">
+              <div>
+                <h2>Stock movement summary</h2>
+                <p>Activity in the selected period</p>
+              </div>
+            </div>
+            {filtered.length ? (
+              <div className="movement-summary">
+                <div
+                  className="donut"
+                  style={{
+                    background:
+                      totalMoved > 0
+                        ? `conic-gradient(#1b59f8 0 ${incomingPct}%, #ff9166 0)`
+                        : "#edf0f4",
+                  }}
+                >
+                  <span>
+                    <strong>{totalMoved}</strong>
+                    <small>units moved</small>
+                  </span>
+                </div>
+                <div>
+                  <p>
+                    <i className="incoming" />
+                    Incoming <strong>{incoming}</strong>
+                  </p>
+                  <p>
+                    <i className="outgoing" />
+                    Outgoing <strong>{outgoing}</strong>
+                  </p>
+                  <p>
+                    <i className="adjustment" />
+                    Adjustments{" "}
+                    <strong>{filtered.filter((m) => m.type === "adjustment").length}</strong>
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <Empty
+                compact
+                title="No movements in period"
+                text="Try selecting a wider reporting period or record new stock movements."
+              />
+            )}
+          </section>
+          <section className="panel low-report">
+            <div className="panel-head">
+              <div>
+                <h2>Low-stock overview</h2>
+                <p>Current products at or below reorder level</p>
+              </div>
+            </div>
+            {attentionProducts.length ? (
+              attentionProducts.map((p) => (
+                <div key={p.id}>
+                  <span>
+                    <strong>{p.name}</strong>
+                    <small>{p.sku}</small>
+                  </span>
+                  <Status product={p} />
+                  <b>
+                    {p.quantity} / {p.reorderLevel}
+                  </b>
+                </div>
+              ))
+            ) : (
+              <Empty
+                compact
+                title="No items below reorder level"
+                text="All current products are stocked above their reorder threshold."
+              />
+            )}
+          </section>
+        </div>
+      ) : (
+        <section className="panel">
+          <Empty
+            title="No inventory data to report"
+            text="Add products on the Products page to generate valuation, distribution, and low-stock reports."
+          />
         </section>
-      </div>
+      )}
     </>
   );
 }
@@ -1565,7 +2184,7 @@ function SettingsPage({
   const submit = (e: FormEvent) => {
     e.preventDefault();
     onSave(draft);
-    notify("Workspace settings saved locally.");
+    notify("Workspace settings saved.");
   };
   return (
     <>
@@ -1588,6 +2207,7 @@ function SettingsPage({
               <textarea
                 value={draft.businessInfo}
                 onChange={(e) => update("businessInfo", e.target.value)}
+                placeholder="Optional description of your business or warehouse"
               />
             </Field>
             <Field label="Currency preference">
@@ -1602,7 +2222,7 @@ function SettingsPage({
         <section className="panel settings-section">
           <div>
             <h2>User profile</h2>
-            <p>Your local demo profile and account details.</p>
+            <p>Your workspace profile and account details.</p>
           </div>
           <div className="settings-fields">
             <Field label="Full name">
@@ -1617,7 +2237,7 @@ function SettingsPage({
                 type="email"
                 value={draft.userEmail}
                 onChange={(e) => update("userEmail", e.target.value)}
-                required
+                placeholder="Enter your email address"
               />
             </Field>
           </div>
@@ -1642,7 +2262,7 @@ function SettingsPage({
             <label>
               <span>
                 <strong>Weekly inventory digest</strong>
-                <small>Include a weekly summary in the demo preferences.</small>
+                <small>Include a weekly summary in your workspace preferences.</small>
               </span>
               <input
                 type="checkbox"
@@ -1673,10 +2293,49 @@ function AppShell({
 }) {
   const [mobile, setMobile] = useState(false);
   const [account, setAccount] = useState(false);
+  const accountWrapRef = useRef<HTMLDivElement | null>(null);
+  const profileTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!account) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (
+        accountWrapRef.current &&
+        event.target instanceof Node &&
+        !accountWrapRef.current.contains(event.target)
+      ) {
+        setAccount(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setAccount(false);
+        profileTriggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [account]);
+
+  const lowStockCount = data.products.filter(isLowStock).length;
+  const workspaceInitials =
+    data.settings.businessName
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((part) => part[0])
+      .join("")
+      .slice(0, 2)
+      .toUpperCase() || "WS";
+
   return (
     <div className="app-shell">
       {mobile && (
         <button
+          type="button"
           className="nav-scrim"
           aria-label="Close navigation"
           onClick={() => setMobile(false)}
@@ -1689,21 +2348,27 @@ function AppShell({
             <strong>STOCKROOM</strong>
             <span>Inventory, considered.</span>
           </div>
-          <button className="icon-button mobile-close" onClick={() => setMobile(false)}>
+          <button
+            type="button"
+            className="icon-button mobile-close"
+            aria-label="Close navigation"
+            onClick={() => setMobile(false)}
+          >
             <Icon name="close" />
           </button>
         </div>
-        <button className="workspace">
-          <div>NS</div>
+        <button type="button" className="workspace">
+          <div>{workspaceInitials}</div>
           <span>
             <small>Workspace</small>
             <strong>{data.settings.businessName}</strong>
           </span>
           <Icon name="chevron" />
         </button>
-        <nav>
+        <nav aria-label="Main navigation">
           {nav.slice(0, 6).map((item) => (
             <button
+              type="button"
               key={item.id}
               className={page === item.id ? "active" : ""}
               onClick={() => {
@@ -1713,15 +2378,13 @@ function AppShell({
             >
               <Icon name={item.id} />
               <span>{item.label}</span>
-              {item.id === "inventory" &&
-                data.products.filter((p) => p.quantity <= p.reorderLevel).length > 0 && (
-                  <b>{data.products.filter((p) => p.quantity <= p.reorderLevel).length}</b>
-                )}
+              {item.id === "inventory" && lowStockCount > 0 && <b>{lowStockCount}</b>}
             </button>
           ))}
         </nav>
-        <div className="sidebar-footer">
+        <div className="sidebar-footer" ref={accountWrapRef}>
           <button
+            type="button"
             className={page === "settings" ? "active" : ""}
             onClick={() => {
               setPage("settings");
@@ -1731,37 +2394,55 @@ function AppShell({
             <Icon name="settings" />
             <span>Settings</span>
           </button>
-          <button className="profile" onClick={() => setAccount(!account)}>
+          <button
+            ref={profileTriggerRef}
+            type="button"
+            className="profile"
+            aria-haspopup="menu"
+            aria-expanded={account}
+            onClick={() => setAccount((current) => !current)}
+          >
             <div>
               {data.settings.userName
                 .split(" ")
+                .filter(Boolean)
                 .map((part) => part[0])
                 .join("")
-                .slice(0, 2)}
+                .slice(0, 2)
+                .toUpperCase() || "U"}
             </div>
             <span>
               <strong>{data.settings.userName}</strong>
-              <small>{data.settings.userEmail}</small>
+              <small>{data.settings.userEmail || "Email not configured"}</small>
             </span>
             <Icon name="chevron" />
           </button>
           {account && (
-            <div className="account-menu">
+            <div className="account-menu" role="menu" aria-label="Account menu">
               <button
+                type="button"
+                role="menuitem"
                 onClick={() => {
                   setPage("settings");
                   setAccount(false);
+                  setMobile(false);
                 }}
               >
                 Profile settings
               </button>
               <button
+                type="button"
+                role="menuitem"
                 onClick={() => {
-                  localStorage.removeItem(storageKey);
+                  try {
+                    localStorage.removeItem(storageKey);
+                  } catch {
+                    // Ignore storage removal errors.
+                  }
                   location.reload();
                 }}
               >
-                Reset demo data
+                Reset workspace data
               </button>
             </div>
           )}
@@ -1769,11 +2450,21 @@ function AppShell({
       </aside>
       <div className="app-main">
         <div className="mobile-bar">
-          <button className="icon-button" onClick={() => setMobile(true)}>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Open navigation"
+            onClick={() => setMobile(true)}
+          >
             <Icon name="menu" />
           </button>
           <strong>STOCKROOM</strong>
-          <button className="icon-button">
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Notifications"
+            onClick={() => setPage("inventory")}
+          >
             <Icon name="bell" />
           </button>
         </div>
@@ -1785,14 +2476,29 @@ function AppShell({
 
 export default function App() {
   const [data, setData] = useStore();
-  const [page, setPage] = useState<Page>(() => (location.hash.slice(1) as Page) || "overview");
+  const [page, setPage] = useState<Page>(getPageFromHash);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastSeqRef = useRef(0);
+
   useEffect(() => {
-    location.hash = page;
+    const onHashChange = () => {
+      setPage(getPageFromHash());
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  useEffect(() => {
+    const targetHash = `#${page}`;
+    if (location.hash !== targetHash) {
+      location.hash = targetHash;
+    }
     window.scrollTo(0, 0);
   }, [page]);
+
   const notify = (message: string, tone: "success" | "error" = "success") => {
-    const id = Date.now();
+    toastSeqRef.current += 1;
+    const id = Date.now() + toastSeqRef.current;
     setToasts((current) => [...current, { id, message, tone }]);
     window.setTimeout(
       () => setToasts((current) => current.filter((toast) => toast.id !== id)),
@@ -1800,7 +2506,8 @@ export default function App() {
     );
   };
   let content: ReactNode;
-  if (page === "overview") content = <Overview data={data} setPage={setPage} />;
+  if (page === "overview")
+    content = <Overview data={data} setData={setData} notify={notify} setPage={setPage} />;
   else if (page === "products")
     content = <ProductsPage data={data} setData={setData} notify={notify} />;
   else if (page === "inventory")
@@ -1826,6 +2533,8 @@ export default function App() {
             <i />
             {toast.message}
             <button
+              type="button"
+              aria-label="Dismiss notification"
               onClick={() => setToasts((current) => current.filter((item) => item.id !== toast.id))}
             >
               <Icon name="close" />
