@@ -1,7 +1,7 @@
-import type { SVGProps } from "react";
+import type { ReactNode, SVGProps } from "react";
 
 export function Icon({ name, ...props }: { name: string } & SVGProps<SVGSVGElement>) {
-  const paths: Record<string, React.ReactNode> = {
+  const paths: Record<string, ReactNode> = {
     overview: (
       <>
         <rect x="3" y="3" width="7" height="7" rx="1" />

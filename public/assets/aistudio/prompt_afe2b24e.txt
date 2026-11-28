@@ -1,0 +1,190 @@
+# STOCKROOM — PHASE 2, STAGE 3
+## Hooks, Shared UI & Layout Extraction
+
+Stage 2 is complete and approved. We are now proceeding with Stage 3 of the architecture refactor.
+
+### Primary objective
+
+Extract reusable React hooks, shared UI components, and application layout components from `src/App.tsx` into dedicated modules.
+
+This is an architecture refactor, NOT a redesign.
+
+**Preserve the existing interface exactly.** Do not change the visual design, typography, colors, spacing, CSS classes, responsive behavior, copy, or existing interactions.
+
+### 1. Inspect before changing anything
+
+Review the current project structure and `src/App.tsx`.
+
+Identify the actual implementations of:
+- Workspace state and persistence (`useStore`)
+- Hash-based navigation
+- Toast notifications
+- Dismissible menus and outside-click behavior
+- Shared UI primitives
+- Application shell and page header
+
+Use the existing implementations as the source of truth. Do not create duplicate components or hooks.
+
+### 2. Extract reusable hooks
+
+Create or update:
+
+`src/hooks/`
+- `useWorkspaceStore.ts`
+- `useHashRoute.ts`
+- `useToasts.ts`
+- `useDismissibleMenu.ts`
+
+Requirements:
+
+**useWorkspaceStore**
+- Move the existing workspace state and action orchestration out of `App.tsx`.
+- Use the existing `src/lib/storage.ts` repository and mutation functions.
+- Preserve the `stockroom-demo-v2` storage key.
+- Preserve initial-load and persistence guards.
+- Preserve storage error notifications.
+- Preserve all existing workspace actions and their behavior.
+- Do not introduce a new state-management library.
+
+**useHashRoute**
+- Preserve all existing routes and hash navigation.
+- Preserve browser back/forward behavior.
+- Preserve the current default route and invalid-route handling.
+
+**useToasts**
+- Preserve notification tones, timing, and dismissal behavior.
+- Ensure timers are cleaned up appropriately.
+- Preserve the existing toast API wherever practical.
+
+**useDismissibleMenu**
+- Preserve outside-click dismissal.
+- Preserve Escape-key dismissal.
+- Preserve existing menu behavior and accessibility.
+
+### 3. Extract shared UI components
+
+Create or update:
+
+`src/components/ui/`
+
+Extract the existing shared implementations where present:
+
+- `Button.tsx`
+- `Empty.tsx`
+- `ExportMenu.tsx`
+- `Field.tsx`
+- `Icon.tsx`
+- `Metric.tsx`
+- `Modal.tsx`
+- `Status.tsx`
+- `ToastStack.tsx`
+
+Requirements:
+- Preserve existing props and behavior.
+- Preserve existing CSS class names.
+- Keep components reusable and appropriately typed.
+- Do not introduce a component library.
+- Do not redesign or simplify components during extraction.
+- Avoid unnecessary abstractions.
+
+### 4. Extract layout components
+
+Create or update:
+
+`src/components/layout/`
+
+- `AppShell.tsx`
+- `PageHeader.tsx`
+
+AppShell should own the existing application-level layout, including the sidebar, navigation, account menu, and mobile navigation behavior.
+
+PageHeader should preserve the existing page title, description, actions, and layout.
+
+Do not move individual feature pages into separate files yet. That belongs to Stage 4.
+
+### 5. Target structure
+
+Aim for:
+
+src/
+├── app/
+│   └── App.tsx
+├── components/
+│   ├── layout/
+│   │   ├── AppShell.tsx
+│   │   └── PageHeader.tsx
+│   └── ui/
+│       ├── Button.tsx
+│       ├── Empty.tsx
+│       ├── ExportMenu.tsx
+│       ├── Field.tsx
+│       ├── Icon.tsx
+│       ├── Metric.tsx
+│       ├── Modal.tsx
+│       ├── Status.tsx
+│       └── ToastStack.tsx
+├── hooks/
+│   ├── useDismissibleMenu.ts
+│   ├── useHashRoute.ts
+│   ├── useToasts.ts
+│   └── useWorkspaceStore.ts
+├── lib/
+├── data/
+├── features/
+├── types/
+├── index.css
+└── main.tsx
+
+This is a target structure, not permission to create empty or unnecessary files. If a component does not exist or does not warrant extraction, explain why.
+
+### 6. Architecture rules
+
+- Keep business logic in `src/lib/`.
+- Keep React hooks in `src/hooks/`.
+- Keep reusable interface components in `src/components/`.
+- Keep feature-specific page implementations in `src/App.tsx` for now.
+- Avoid circular dependencies.
+- Avoid unnecessary dependencies.
+- Maintain existing TypeScript types.
+- Use the existing `@/` import alias.
+- Do not modify `src/index.css` unless a genuine import or compatibility issue requires it.
+- Do not introduce Supabase or other backend services.
+
+### 7. Regression testing
+
+After extraction, run:
+
+1. `npx tsc --noEmit`
+2. `npm run build`
+3. `compile_applet`, if available.
+
+Verify:
+
+- All seven routes render.
+- Navigation and browser history work.
+- Sidebar and mobile navigation work.
+- Account menu and dismissible menus work.
+- Modals open and close correctly.
+- Escape-key dismissal works.
+- Toast notifications appear and dismiss.
+- Product and category CRUD still work.
+- Stock adjustments still work.
+- Settings, exports, imports, and reset still work.
+- Workspace persistence still works after refresh.
+
+Do not claim interactive browser testing if only SSR or static checks were performed.
+
+### 8. Final report
+
+When finished, provide:
+
+1. Files created.
+2. Files modified.
+3. Files removed, if any.
+4. Hooks and components extracted.
+5. Important architectural decisions.
+6. Confirmation that existing UI and behavior were preserved.
+7. TypeScript, build, and other test results.
+8. Any outstanding issues or manual checks.
+
+**STOP AFTER STAGE 3. Do not begin Stage 4 until the implementation has been reviewed and explicitly approved.**
