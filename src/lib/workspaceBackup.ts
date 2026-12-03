@@ -6,13 +6,7 @@ import type {
   ImportPreviewSummary,
   WorkspaceBackup,
 } from "../types/backup";
-import type {
-  Category,
-  Product,
-  Settings,
-  StockMovement,
-  StoreData,
-} from "../types/inventory";
+import type { Category, Product, Settings, StockMovement, StoreData } from "../types/inventory";
 
 export type {
   BackupParseResult,
@@ -154,15 +148,9 @@ export function sanitizeStoreData(raw: unknown): { data: StoreData; fromValidSto
       fromValidStorage: false,
     };
   }
-  const categories = Array.isArray(raw.categories)
-    ? raw.categories.filter(isValidCategory)
-    : [];
-  const products = Array.isArray(raw.products)
-    ? raw.products.filter(isValidProduct)
-    : [];
-  const movements = Array.isArray(raw.movements)
-    ? raw.movements.filter(isValidMovement)
-    : [];
+  const categories = Array.isArray(raw.categories) ? raw.categories.filter(isValidCategory) : [];
+  const products = Array.isArray(raw.products) ? raw.products.filter(isValidProduct) : [];
+  const movements = Array.isArray(raw.movements) ? raw.movements.filter(isValidMovement) : [];
   const settings = sanitizeSettings(raw.settings);
   return {
     data: { categories, products, movements, settings },
@@ -281,7 +269,11 @@ export function parseAndValidateBackup(rawText: string): BackupParseResult {
     settings: rawSettings,
   } = parsed.data;
 
-  if (!Array.isArray(rawCategories) || !Array.isArray(rawProducts) || !Array.isArray(rawMovements)) {
+  if (
+    !Array.isArray(rawCategories) ||
+    !Array.isArray(rawProducts) ||
+    !Array.isArray(rawMovements)
+  ) {
     return {
       ok: false,
       error: "Backup file must include categories, products, and movements arrays.",
@@ -444,9 +436,7 @@ function computeMergeResult(
       continue;
     }
     const resolvedCategoryId =
-      incomingProd.categoryId === ""
-        ? ""
-        : (categoryRemap.get(incomingProd.categoryId) ?? "");
+      incomingProd.categoryId === "" ? "" : (categoryRemap.get(incomingProd.categoryId) ?? "");
     if (incomingProd.categoryId !== "" && !resolvedCategoryId) {
       throw new Error(
         `Cannot merge product "${incomingProd.name}": missing mapped category (${incomingProd.categoryId}).`,

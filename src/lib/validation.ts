@@ -1,12 +1,19 @@
 import type { Category, MovementType, Product, Settings } from "../types/inventory";
 import type { ProductDraft } from "../types/ui";
 
+export interface ValidateProductDraftOptions {
+  requireCategory?: boolean;
+  allowUncategorized?: boolean;
+}
+
 export function validateProductDraft(
   draft: ProductDraft,
   products: Product[],
   categories: Category[],
   editingProductId?: string,
+  options: ValidateProductDraftOptions = {},
 ): Record<string, string> {
+  const { requireCategory = false, allowUncategorized = true } = options;
   const errors: Record<string, string> = {};
   const normalizedSku = draft.sku.trim().toLowerCase();
 
@@ -24,8 +31,17 @@ export function validateProductDraft(
     errors.sku = "This SKU is already in use.";
   }
 
-  if (categories.length > 0 && !draft.categoryId) {
+  const trimmedCategoryId = draft.categoryId.trim();
+  const hasMatchingCategory = trimmedCategoryId
+    ? categories.some((category) => category.id === trimmedCategoryId)
+    : false;
+
+  if (trimmedCategoryId && !hasMatchingCategory) {
+    errors.categoryId = "Select a valid category.";
+  } else if (categories.length > 0 && !trimmedCategoryId) {
     errors.categoryId = "Select a category.";
+  } else if (categories.length === 0 && requireCategory && !allowUncategorized) {
+    errors.categoryId = "No permitted categories are assigned to your account.";
   }
 
   if (draft.unitCost < 0 || draft.sellingPrice < 0) {
@@ -49,7 +65,8 @@ export function validateCategoryInput(
   const normalized = trimmed.toLowerCase();
   if (
     categories.some(
-      (category) => category.name.trim().toLowerCase() === normalized && category.id !== editingCategoryId,
+      (category) =>
+        category.name.trim().toLowerCase() === normalized && category.id !== editingCategoryId,
     )
   ) {
     return "A category with this name already exists.";

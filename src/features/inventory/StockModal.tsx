@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/Button";
 import { Field } from "@/components/ui/Field";
 import { Icon } from "@/components/ui/Icon";
@@ -6,39 +6,73 @@ import { Modal } from "@/components/ui/Modal";
 import { calculateResultingStock, validateStockAdjustment } from "@/lib/validation";
 import type { MovementType, Product } from "@/types/inventory";
 
+const DEFAULT_MOVEMENT_TYPES: MovementType[] = ["incoming", "outgoing", "adjustment"];
+
 interface StockModalProps {
   product: Product;
+  allowedTypes?: MovementType[];
   onClose: () => void;
-  onSave: (type: MovementType, quantity: number, notes: string, target?: number) => void;
+  onSave: (
+    type: MovementType,
+    quantity: number,
+    notes: string,
+    target?: number,
+  ) => void | Promise<void>;
 }
 
-export function StockModal({ product, onClose, onSave }: StockModalProps) {
-  const [type, setType] = useState<MovementType>("incoming");
+export function StockModal({
+  product,
+  allowedTypes = DEFAULT_MOVEMENT_TYPES,
+  onClose,
+  onSave,
+}: StockModalProps) {
+  const [type, setType] = useState<MovementType>(() => allowedTypes[0] ?? "incoming");
   const [quantity, setQuantity] = useState(1);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (allowedTypes.length > 0 && !allowedTypes.includes(type)) {
+      setType(allowedTypes[0]);
+      setError("");
+    }
+  }, [allowedTypes, type]);
 
   const resulting = calculateResultingStock(type, product.quantity, quantity);
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    if (!allowedTypes.includes(type)) {
+      setError("You do not have permission to record this stock movement type.");
+      return;
+    }
     const validation = validateStockAdjustment(type, quantity, product.quantity, notes);
     if (!validation.ok) return setError(validation.error);
-    onSave(type, quantity, notes.trim(), type === "adjustment" ? quantity : undefined);
+    setSubmitting(true);
+    try {
+      await onSave(type, quantity, notes.trim(), type === "adjustment" ? quantity : undefined);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
     <Modal
       title="Update stock"
       subtitle={`${product.name} · ${product.quantity} currently available`}
-      onClose={onClose}
+      onClose={() => {
+        if (!submitting) onClose();
+      }}
     >
-      <form className="modal-form" onSubmit={submit}>
+      <form className="modal-form" onSubmit={(e) => void submit(e)}>
         <div className="segmented">
-          {(["incoming", "outgoing", "adjustment"] satisfies MovementType[]).map((item) => (
+          {allowedTypes.map((item) => (
             <button
               type="button"
               className={type === item ? "active" : ""}
+              disabled={submitting}
               onClick={() => {
                 setType(item);
                 setError("");
@@ -54,6 +88,7 @@ export function StockModal({ product, onClose, onSave }: StockModalProps) {
             type="number"
             min="0"
             value={quantity}
+            disabled={submitting}
             onChange={(e) => {
               const parsed = Number(e.target.value);
               setQuantity(Number.isFinite(parsed) ? parsed : 0);
@@ -73,15 +108,18 @@ export function StockModal({ product, onClose, onSave }: StockModalProps) {
         <Field label="Notes">
           <textarea
             value={notes}
+            disabled={submitting}
             onChange={(e) => setNotes(e.target.value)}
             placeholder="Why is this stock changing?"
           />
         </Field>
         <footer>
-          <Button type="button" variant="secondary" onClick={onClose}>
+          <Button type="button" variant="secondary" disabled={submitting} onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit">Record movement</Button>
+          <Button type="submit" disabled={submitting}>
+            {submitting ? "Recording…" : "Record movement"}
+          </Button>
         </footer>
       </form>
     </Modal>

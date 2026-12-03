@@ -87,7 +87,7 @@ export function Modal({
     };
   }, []);
 
-  return createPortal(
+  const modalNode = (
     <div
       className="modal-backdrop"
       onMouseDown={(event) => event.target === event.currentTarget && onClose()}
@@ -111,7 +111,8 @@ export function Modal({
         </header>
         {children}
       </section>
-    </div>,
-    document.body,
+    </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modalNode, document.body) : modalNode;
 }

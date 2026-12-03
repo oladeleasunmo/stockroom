@@ -2,12 +2,14 @@ export type MovementType = "incoming" | "outgoing" | "adjustment";
 
 export type Category = {
   id: string;
+  workspaceId?: string;
   name: string;
   description: string;
 };
 
 export type Product = {
   id: string;
+  workspaceId?: string;
   name: string;
   sku: string;
   categoryId: string;
@@ -16,12 +18,14 @@ export type Product = {
   sellingPrice: number;
   quantity: number;
   reorderLevel: number;
+  archivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 };
 
 export type StockMovement = {
   id: string;
+  workspaceId?: string;
   productId: string;
   type: MovementType;
   quantity: number;

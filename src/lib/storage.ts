@@ -23,9 +23,10 @@ export function createEmptyWorkspaceData(): StoreData {
   };
 }
 
-export function loadWorkspaceFromStorage(
-  storage: StorageReader | null = getDefaultStorage(),
-): { data: StoreData; fromValidStorage: boolean } {
+export function loadWorkspaceFromStorage(storage: StorageReader | null = getDefaultStorage()): {
+  data: StoreData;
+  fromValidStorage: boolean;
+} {
   if (!storage) {
     return { data: createEmptyWorkspaceData(), fromValidStorage: false };
   }

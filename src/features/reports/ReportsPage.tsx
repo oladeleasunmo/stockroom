@@ -3,106 +3,390 @@ import { PageHeader } from "@/components/layout/PageHeader";
 import { Empty } from "@/components/ui/Empty";
 import { ExportMenu } from "@/components/ui/ExportMenu";
 import { Metric } from "@/components/ui/Metric";
+import { MovementActivityChart } from "@/components/ui/MovementActivityChart";
 import { Status } from "@/components/ui/Status";
 import {
-  calculateCategoryUnitDistribution,
+  calculateCategoryAnalytics,
   calculateMovementSummary,
   calculateStockOverview,
-  filterMovementsByRange,
+  calculateTopMovedProducts,
+  filterMovementsByDateRange,
+  getActiveProducts,
+  resolveDateRangeWindow,
+  type DateRangeFilter,
+  type DateRangePreset,
+  type MovementGranularity,
 } from "@/lib/analytics";
-import { money } from "@/lib/format";
-import type { StoreData } from "@/types/inventory";
+import { dateTime, getCategoryName, getProductDisplay, money } from "@/lib/format";
+import { downloadTextFile } from "@/lib/download";
+import {
+  buildCategoriesCsvExport,
+  buildMovementsCsvExport,
+  buildProductsCsvExport,
+  type ProductHealthFilter,
+} from "@/lib/inventoryExport";
+import { approachingReorderCeiling } from "@/lib/stock";
+import type { Product, StoreData } from "@/types/inventory";
 import type { NotifyFn } from "@/types/ui";
+
+const CHART_PALETTE = [
+  "var(--chart-1)",
+  "var(--chart-2)",
+  "var(--chart-3)",
+  "var(--chart-4)",
+  "var(--chart-5)",
+  "var(--chart-6)",
+];
 
 interface ReportsPageProps {
   data: StoreData;
   notify: NotifyFn;
 }
 
+const PRESET_OPTIONS: Array<{ value: DateRangePreset; label: string }> = [
+  { value: "today", label: "Today" },
+  { value: "7", label: "Last 7 days" },
+  { value: "30", label: "Last 30 days" },
+  { value: "90", label: "Last 90 days" },
+  { value: "all", label: "All time" },
+  { value: "custom", label: "Custom" },
+];
+
+type HealthTab = "attention" | "out-of-stock" | "low-stock" | "approaching";
+
+function formatSigned(value: number): string {
+  if (value > 0) return `+${value.toLocaleString()}`;
+  if (value < 0) return `−${Math.abs(value).toLocaleString()}`;
+  return "0";
+}
+
 export function ReportsPage({ data, notify }: ReportsPageProps) {
-  const [range, setRange] = useState("all");
-  const filtered = useMemo(
-    () => filterMovementsByRange(data.movements, range),
+  const [range, setRange] = useState<DateRangeFilter>({ preset: "30" });
+  const [granularity, setGranularity] = useState<MovementGranularity>("daily");
+  const [healthTab, setHealthTab] = useState<HealthTab>("attention");
+
+  const activeProducts = useMemo(() => getActiveProducts(data.products), [data.products]);
+
+  const overview = useMemo(() => calculateStockOverview(activeProducts), [activeProducts]);
+
+  const rangeWindow = useMemo(
+    () => resolveDateRangeWindow(range, data.movements),
+    [range, data.movements],
+  );
+
+  const filteredMovements = useMemo(
+    () => filterMovementsByDateRange(data.movements, range),
     [data.movements, range],
   );
-  const {
-    inventoryValue: value,
-    totalUnits,
-    lowStock: lowProducts,
-    outOfStock: outProducts,
-    attentionItems: attentionProducts,
-  } = useMemo(() => calculateStockOverview(data.products), [data.products]);
-  const {
-    incoming,
-    outgoing,
-    incomingCount,
-    outgoingCount,
-    adjustmentCount,
-    totalMoved,
-    incomingPct,
-  } = useMemo(() => calculateMovementSummary(filtered), [filtered]);
-  const { items: categoryUnits, maxUnits: maxCategoryUnits } = useMemo(
-    () => calculateCategoryUnitDistribution(data.categories, data.products),
-    [data.categories, data.products],
+
+  const movementSummary = useMemo(
+    () => calculateMovementSummary(filteredMovements),
+    [filteredMovements],
   );
+
+  const adjustmentHistory = useMemo(
+    () =>
+      filteredMovements
+        .filter((m) => m.type === "adjustment")
+        .sort((a, b) => +new Date(b.date) - +new Date(a.date)),
+    [filteredMovements],
+  );
+
+  const topMovedProducts = useMemo(
+    () => calculateTopMovedProducts(filteredMovements, data.products, 8),
+    [filteredMovements, data.products],
+  );
+
+  const categoryAnalytics = useMemo(
+    () => calculateCategoryAnalytics(data.categories, activeProducts),
+    [data.categories, activeProducts],
+  );
+
+  const healthItems: Array<{ product: Product; badgeLabel?: string }> = useMemo(() => {
+    if (healthTab === "out-of-stock") {
+      return overview.outOfStock.map((product) => ({ product }));
+    }
+    if (healthTab === "low-stock") {
+      return overview.lowStock.map((product) => ({ product }));
+    }
+    if (healthTab === "approaching") {
+      return overview.approachingReorder.map((product) => ({
+        product,
+        badgeLabel: `Ceiling ${approachingReorderCeiling(product.reorderLevel)}`,
+      }));
+    }
+    return [
+      ...overview.outOfStock.map((product) => ({ product })),
+      ...overview.lowStock.map((product) => ({ product })),
+      ...overview.approachingReorder.map((product) => ({
+        product,
+        badgeLabel: "Approaching reorder",
+      })),
+    ];
+  }, [healthTab, overview]);
+
+  const exportHealthFilter: ProductHealthFilter =
+    healthTab === "attention" ? "all" : (healthTab as ProductHealthFilter);
+
+  const handleSelectPreset = (preset: DateRangePreset) => {
+    if (preset === "custom") {
+      const todayKey = new Date().toISOString().slice(0, 10);
+      setRange({
+        preset: "custom",
+        startDate: range.startDate ?? rangeWindow.startKey ?? todayKey,
+        endDate: range.endDate ?? rangeWindow.endKey ?? todayKey,
+      });
+      return;
+    }
+    setRange({ preset });
+  };
+
+  const quickCsvExport = (kind: "movements" | "products" | "categories") => {
+    if (kind === "movements") {
+      const file = buildMovementsCsvExport(data, { range });
+      downloadTextFile(file.content, file.filename, file.mimeType);
+      notify("Stock movements CSV exported.");
+      return;
+    }
+    if (kind === "products") {
+      const file = buildProductsCsvExport(data, { healthFilter: exportHealthFilter });
+      downloadTextFile(file.content, file.filename, file.mimeType);
+      notify("Product inventory CSV exported.");
+      return;
+    }
+    const file = buildCategoriesCsvExport(data);
+    downloadTextFile(file.content, file.filename, file.mimeType);
+    notify("Category summary CSV exported.");
+  };
 
   return (
     <>
-      <PageHeader page="reports" action={<ExportMenu data={data} notify={notify} />} />
-      <div className="report-filter">
-        <span>Reporting period</span>
-        <select aria-label="Reporting period" value={range} onChange={(e) => setRange(e.target.value)}>
-          <option value="all">All time</option>
-          <option value="7">Last 7 days</option>
-          <option value="30">Last 30 days</option>
-          <option value="90">Last 90 days</option>
-        </select>
-      </div>
-      <section className="metrics report-metrics">
+      <PageHeader
+        page="reports"
+        action={
+          <ExportMenu data={data} notify={notify} range={range} healthFilter={exportHealthFilter} />
+        }
+      />
+
+      <section className="reports-filter-bar panel" aria-label="Reporting period controls">
+        <div className="reports-filter-row">
+          <div className="reports-period-pills" role="group" aria-label="Reporting period">
+            {PRESET_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={range.preset === option.value ? "active" : ""}
+                onClick={() => handleSelectPreset(option.value)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          {range.preset === "custom" && (
+            <div className="custom-date-inputs">
+              <label>
+                <span>From</span>
+                <input
+                  type="date"
+                  aria-label="Custom start date"
+                  value={range.startDate ?? ""}
+                  onChange={(e) =>
+                    setRange({
+                      preset: "custom",
+                      startDate: e.target.value,
+                      endDate: range.endDate ?? "",
+                    })
+                  }
+                />
+              </label>
+              <label>
+                <span>To</span>
+                <input
+                  type="date"
+                  aria-label="Custom end date"
+                  value={range.endDate ?? ""}
+                  onChange={(e) =>
+                    setRange({
+                      preset: "custom",
+                      startDate: range.startDate ?? "",
+                      endDate: e.target.value,
+                    })
+                  }
+                />
+              </label>
+            </div>
+          )}
+        </div>
+        <div className="reports-filter-meta">
+          <span>
+            Period: <strong>{rangeWindow.periodLabel}</strong>
+          </span>
+          <span className="reports-snapshot-note">
+            Date filters apply to movement analytics and movement exports; inventory valuation,
+            categories, and stock health show current active stock.
+          </span>
+        </div>
+      </section>
+
+      <section className="metrics reports-summary-metrics" aria-label="Inventory summary">
+        <Metric
+          label="Total products"
+          value={overview.totalProducts.toLocaleString()}
+          note={`${overview.availableCount.toLocaleString()} available now`}
+          variant="blue"
+        />
+        <Metric
+          label="Units on hand"
+          value={overview.totalUnits.toLocaleString()}
+          note="Across active products"
+        />
         <Metric
           label="Inventory valuation"
-          value={money(value, data.settings.currency)}
-          note={`${totalUnits} units on hand`}
+          value={money(overview.inventoryValue, data.settings.currency)}
+          note="At unit cost"
+          variant="indigo"
         />
         <Metric
-          label="Incoming units"
-          value={String(incoming)}
-          note={`${incomingCount} receipts`}
-          tone="blue"
-        />
-        <Metric
-          label="Outgoing units"
-          value={String(outgoing)}
-          note={`${outgoingCount} dispatches`}
+          label="Low stock"
+          value={overview.lowStock.length.toLocaleString()}
+          note={`${overview.approachingReorder.length.toLocaleString()} approaching reorder`}
           tone="amber"
         />
         <Metric
-          label="Low-stock items"
-          value={String(lowProducts.length)}
-          note={`${outProducts.length} out of stock`}
+          label="Out of stock"
+          value={overview.outOfStock.length.toLocaleString()}
+          note="Zero units available"
           tone="red"
         />
       </section>
-      {data.products.length ? (
-        <div className="reports-grid">
+
+      <div className="reports-stack">
+        <MovementActivityChart
+          movements={data.movements}
+          granularity={granularity}
+          onGranularityChange={setGranularity}
+          range={range}
+          title="Movement analytics"
+          subtitle="Incoming receipts, outgoing dispatches, net stock change, and adjustments for the active period"
+        />
+
+        <div className="reports-two-col">
           <section className="panel">
             <div className="panel-head">
               <div>
-                <h2>Inventory distribution</h2>
-                <p>Units on hand by category</p>
+                <h2>Most frequently moved products</h2>
+                <p>Ranked by incoming + outgoing volume in {rangeWindow.periodLabel}</p>
+              </div>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => quickCsvExport("movements")}
+              >
+                Export movements CSV
+              </button>
+            </div>
+            {topMovedProducts.length ? (
+              <div className="table-wrap reports-table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Product</th>
+                      <th className="num-col">In</th>
+                      <th className="num-col">Out</th>
+                      <th className="num-col">Volume</th>
+                      <th className="num-col">Net</th>
+                      <th className="num-col">Events</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {topMovedProducts.map((row) => (
+                      <tr key={row.productId}>
+                        <td>
+                          <div className="report-item-title">
+                            <strong>{row.productName}</strong>
+                            <small>
+                              {row.sku}
+                              {!row.isActiveProduct ? " · Archived/removed" : ""}
+                            </small>
+                          </div>
+                        </td>
+                        <td className="num-col tabular-nums tone-in">
+                          +{row.incoming.toLocaleString()}
+                        </td>
+                        <td className="num-col tabular-nums tone-out">
+                          −{row.outgoing.toLocaleString()}
+                        </td>
+                        <td className="num-col tabular-nums">
+                          <strong>{row.totalVolume.toLocaleString()}</strong>
+                        </td>
+                        <td
+                          className={`num-col tabular-nums ${
+                            row.netChange > 0
+                              ? "tone-positive"
+                              : row.netChange < 0
+                                ? "tone-negative"
+                                : ""
+                          }`}
+                        >
+                          {formatSigned(row.netChange)}
+                        </td>
+                        <td className="num-col tabular-nums">
+                          {row.movementCount.toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <Empty
+                compact
+                title="No product movements in period"
+                text="Try expanding the reporting period or recording stock receipts and dispatches."
+              />
+            )}
+          </section>
+
+          <section className="panel">
+            <div className="panel-head">
+              <div>
+                <h2>Adjustment history</h2>
+                <p>
+                  {movementSummary.adjustmentCount > 0
+                    ? `${movementSummary.adjustmentCount} adjustments · ${formatSigned(movementSummary.adjustmentNet)} net units (tracked separately from receipts/dispatches)`
+                    : "Manual stock corrections tracked separately from incoming and outgoing"}
+                </p>
               </div>
             </div>
-            {categoryUnits.length ? (
-              <div className="bar-report">
-                {categoryUnits.map((category) => {
-                  const barWidth = maxCategoryUnits > 0 ? (category.units / maxCategoryUnits) * 100 : 0;
+            {adjustmentHistory.length ? (
+              <div className="adjustment-list">
+                {adjustmentHistory.slice(0, 10).map((movement) => {
+                  const { name, sku } = getProductDisplay(data.products, movement.productId);
                   return (
-                    <div key={category.id}>
-                      <span>{category.name}</span>
+                    <div className="adjustment-row" key={movement.id}>
                       <div>
-                        <i style={{ width: `${barWidth}%` }} />
+                        <strong>{name}</strong>
+                        <small>
+                          {sku} · {movement.notes || "—"}
+                        </small>
                       </div>
-                      <strong>{category.units}</strong>
+                      <div className="adjustment-delta tabular-nums">
+                        <strong
+                          className={
+                            movement.quantity > 0
+                              ? "tone-positive"
+                              : movement.quantity < 0
+                                ? "tone-negative"
+                                : ""
+                          }
+                        >
+                          {formatSigned(movement.quantity)} units
+                        </strong>
+                        <small>
+                          {movement.previousStock.toLocaleString()} →{" "}
+                          {movement.updatedStock.toLocaleString()} · {dateTime(movement.date)}
+                        </small>
+                      </div>
                     </div>
                   );
                 })}
@@ -110,94 +394,241 @@ export function ReportsPage({ data, notify }: ReportsPageProps) {
             ) : (
               <Empty
                 compact
-                title="No categories available"
-                text="Create a category to view unit distribution."
-              />
-            )}
-          </section>
-          <section className="panel">
-            <div className="panel-head">
-              <div>
-                <h2>Stock movement summary</h2>
-                <p>Activity in the selected period</p>
-              </div>
-            </div>
-            {filtered.length ? (
-              <div className="movement-summary">
-                <div
-                  className="donut"
-                  style={{
-                    background:
-                      totalMoved > 0
-                        ? `conic-gradient(#1b59f8 0 ${incomingPct}%, #ff9166 0)`
-                        : "#edf0f4",
-                  }}
-                >
-                  <span>
-                    <strong>{totalMoved}</strong>
-                    <small>units moved</small>
-                  </span>
-                </div>
-                <div>
-                  <p>
-                    <i className="incoming" />
-                    Incoming <strong>{incoming}</strong>
-                  </p>
-                  <p>
-                    <i className="outgoing" />
-                    Outgoing <strong>{outgoing}</strong>
-                  </p>
-                  <p>
-                    <i className="adjustment" />
-                    Adjustments <strong>{adjustmentCount}</strong>
-                  </p>
-                </div>
-              </div>
-            ) : (
-              <Empty
-                compact
-                title="No movements in period"
-                text="Try selecting a wider reporting period or record new stock movements."
-              />
-            )}
-          </section>
-          <section className="panel low-report">
-            <div className="panel-head">
-              <div>
-                <h2>Low-stock overview</h2>
-                <p>Current products at or below reorder level</p>
-              </div>
-            </div>
-            {attentionProducts.length ? (
-              attentionProducts.map((p) => (
-                <div key={p.id}>
-                  <span>
-                    <strong>{p.name}</strong>
-                    <small>{p.sku}</small>
-                  </span>
-                  <Status product={p} />
-                  <b>
-                    {p.quantity} / {p.reorderLevel}
-                  </b>
-                </div>
-              ))
-            ) : (
-              <Empty
-                compact
-                title="No items below reorder level"
-                text="All current products are stocked above their reorder threshold."
+                title="No adjustments in period"
+                text="Stock-count reconciliations and manual adjustments appear here separately from incoming and outgoing movements."
               />
             )}
           </section>
         </div>
-      ) : (
+
         <section className="panel">
-          <Empty
-            title="No inventory data to report"
-            text="Add products on the Products page to generate valuation, distribution, and low-stock reports."
-          />
+          <div className="panel-head">
+            <div>
+              <h2>Category analytics</h2>
+              <p>Current active product count, units on hand, and cost valuation by category</p>
+            </div>
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => quickCsvExport("categories")}
+            >
+              Export categories CSV
+            </button>
+          </div>
+          {categoryAnalytics.items.length ? (
+            <div className="table-wrap reports-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Category</th>
+                    <th className="num-col">Products</th>
+                    <th className="num-col">Units</th>
+                    <th className="num-col">Valuation</th>
+                    <th>Value share</th>
+                    <th className="num-col">Low / Out</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {categoryAnalytics.items.map((category, index) => {
+                    const color = CHART_PALETTE[index % CHART_PALETTE.length];
+                    return (
+                      <tr key={category.id}>
+                        <td>
+                          <div className="category-cell-label">
+                            <i style={{ background: color }} />
+                            <div>
+                              <strong>{category.name}</strong>
+                              {category.description && <small>{category.description}</small>}
+                            </div>
+                          </div>
+                        </td>
+                        <td className="num-col tabular-nums">
+                          {category.productCount.toLocaleString()}
+                        </td>
+                        <td className="num-col tabular-nums">{category.units.toLocaleString()}</td>
+                        <td className="num-col tabular-nums">
+                          <strong>{money(category.value, data.settings.currency)}</strong>
+                        </td>
+                        <td className="share-col">
+                          <div className="share-bar-row">
+                            <div className="progress">
+                              <i
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, category.shareOfValuePct))}%`,
+                                  background: color,
+                                }}
+                              />
+                            </div>
+                            <span className="tabular-nums">
+                              {category.shareOfValuePct.toFixed(1)}%
+                            </span>
+                          </div>
+                        </td>
+                        <td className="num-col tabular-nums">
+                          {category.lowStockCount + category.outOfStockCount > 0 ? (
+                            <span className="tone-negative">
+                              {category.lowStockCount.toLocaleString()} low ·{" "}
+                              {category.outOfStockCount.toLocaleString()} out
+                            </span>
+                          ) : (
+                            <span className="muted-text">Healthy</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <td>
+                      <strong>Total active catalogue</strong>
+                    </td>
+                    <td className="num-col tabular-nums">
+                      <strong>{overview.totalProducts.toLocaleString()}</strong>
+                    </td>
+                    <td className="num-col tabular-nums">
+                      <strong>{categoryAnalytics.totalUnits.toLocaleString()}</strong>
+                    </td>
+                    <td className="num-col tabular-nums">
+                      <strong>{money(categoryAnalytics.totalValue, data.settings.currency)}</strong>
+                    </td>
+                    <td className="tabular-nums">100.0%</td>
+                    <td className="num-col tabular-nums">
+                      {overview.lowStock.length.toLocaleString()} low ·{" "}
+                      {overview.outOfStock.length.toLocaleString()} out
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          ) : (
+            <Empty
+              compact
+              title="No category analytics available"
+              text="Create categories and add active products to view category unit and value breakdowns."
+            />
+          )}
         </section>
-      )}
+
+        <section className="panel">
+          <div className="panel-head reports-health-head">
+            <div>
+              <h2>Stock health</h2>
+              <p>Products out of stock, at/below reorder level, or approaching threshold</p>
+            </div>
+            <div className="reports-health-controls">
+              <div className="reports-period-pills" role="tablist" aria-label="Stock health view">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={healthTab === "attention"}
+                  className={healthTab === "attention" ? "active" : ""}
+                  onClick={() => setHealthTab("attention")}
+                >
+                  All attention (
+                  {overview.outOfStock.length +
+                    overview.lowStock.length +
+                    overview.approachingReorder.length}
+                  )
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={healthTab === "out-of-stock"}
+                  className={healthTab === "out-of-stock" ? "active" : ""}
+                  onClick={() => setHealthTab("out-of-stock")}
+                >
+                  Out of stock ({overview.outOfStock.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={healthTab === "low-stock"}
+                  className={healthTab === "low-stock" ? "active" : ""}
+                  onClick={() => setHealthTab("low-stock")}
+                >
+                  Low stock ({overview.lowStock.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={healthTab === "approaching"}
+                  className={healthTab === "approaching" ? "active" : ""}
+                  onClick={() => setHealthTab("approaching")}
+                >
+                  Approaching reorder ({overview.approachingReorder.length})
+                </button>
+              </div>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => quickCsvExport("products")}
+              >
+                Export products CSV
+              </button>
+            </div>
+          </div>
+          {healthItems.length ? (
+            <div className="table-wrap reports-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Product</th>
+                    <th>Category</th>
+                    <th>Status</th>
+                    <th className="num-col">On hand</th>
+                    <th className="num-col">Reorder level</th>
+                    <th className="num-col">Valuation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {healthItems.map(({ product, badgeLabel }) => (
+                    <tr key={product.id}>
+                      <td>
+                        <div className="report-item-title">
+                          <strong>{product.name}</strong>
+                          <small>{product.sku}</small>
+                        </div>
+                      </td>
+                      <td>{getCategoryName(data.categories, product.categoryId)}</td>
+                      <td>
+                        {badgeLabel ? (
+                          <span className="health-note-label">{badgeLabel}</span>
+                        ) : (
+                          <Status product={product} />
+                        )}
+                      </td>
+                      <td className="num-col tabular-nums">
+                        <strong>{product.quantity.toLocaleString()}</strong>
+                      </td>
+                      <td className="num-col tabular-nums">
+                        {product.reorderLevel.toLocaleString()}
+                      </td>
+                      <td className="num-col tabular-nums">
+                        {money(product.unitCost * product.quantity, data.settings.currency)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <Empty
+              compact
+              title={
+                activeProducts.length
+                  ? "No products in this health category"
+                  : "No active products to report"
+              }
+              text={
+                activeProducts.length
+                  ? "No active products currently match this stock health filter."
+                  : "Add active products on the Products page to monitor stock health."
+              }
+            />
+          )}
+        </section>
+      </div>
     </>
   );
 }

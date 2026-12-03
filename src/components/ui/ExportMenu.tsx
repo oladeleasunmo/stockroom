@@ -1,26 +1,98 @@
 import { useId, type KeyboardEvent } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { useDismissibleMenu } from "@/hooks/useDismissibleMenu";
+import type { DateRangeFilter } from "@/lib/analytics";
 import { downloadTextFile } from "@/lib/download";
-import { buildInventoryExport } from "@/lib/inventoryExport";
+import {
+  buildCategoriesCsvExport,
+  buildInventoryExport,
+  buildMovementsCsvExport,
+  buildProductsCsvExport,
+  type ProductHealthFilter,
+} from "@/lib/inventoryExport";
 import type { StoreData } from "@/types/inventory";
 import type { ExportFormat, NotifyFn } from "@/types/ui";
+
+type ExportOption =
+  | { kind: "movements-csv"; label: string; hint: string }
+  | { kind: "products-csv"; label: string; hint: string }
+  | { kind: "categories-csv"; label: string; hint: string }
+  | { kind: "inventory"; format: Exclude<ExportFormat, "csv">; label: string; hint: string };
 
 export function ExportMenu({
   data,
   notify,
+  range,
+  healthFilter = "all",
+  workspaceId,
 }: {
   data: StoreData;
   notify: NotifyFn;
+  range?: DateRangeFilter;
+  healthFilter?: ProductHealthFilter;
+  workspaceId?: string;
 }) {
   const menuId = useId();
   const { open, setOpen, toggle, close, containerRef, triggerRef } = useDismissibleMenu();
 
-  const handleExport = (format: ExportFormat) => {
+  const options: ExportOption[] = [
+    {
+      kind: "movements-csv",
+      label: "Stock movements (.csv)",
+      hint: range && range.preset !== "all" ? "Filtered period" : "All movements",
+    },
+    {
+      kind: "products-csv",
+      label: "Product inventory (.csv)",
+      hint: healthFilter === "all" ? "Active products" : "Filtered health",
+    },
+    {
+      kind: "categories-csv",
+      label: "Category summary (.csv)",
+      hint: "Units & value",
+    },
+    {
+      kind: "inventory",
+      format: "txt",
+      label: "Inventory summary (.txt)",
+      hint: "Plain text",
+    },
+    {
+      kind: "inventory",
+      format: "json",
+      label: "Inventory snapshot (.json)",
+      hint: "Structured data",
+    },
+  ];
+
+  const handleOption = (option: ExportOption) => {
     close();
-    const { content, mimeType, filename } = buildInventoryExport(data, format);
-    downloadTextFile(content, filename, mimeType);
-    notify(`${format.toUpperCase()} report exported.`);
+    const scope = { range, healthFilter, workspaceId };
+
+    if (option.kind === "movements-csv") {
+      const file = buildMovementsCsvExport(data, scope);
+      downloadTextFile(file.content, file.filename, file.mimeType);
+      notify("Stock movements CSV exported.");
+      return;
+    }
+
+    if (option.kind === "products-csv") {
+      const file = buildProductsCsvExport(data, scope);
+      downloadTextFile(file.content, file.filename, file.mimeType);
+      notify("Product inventory CSV exported.");
+      return;
+    }
+
+    if (option.kind === "categories-csv") {
+      const file = buildCategoriesCsvExport(data, scope);
+      downloadTextFile(file.content, file.filename, file.mimeType);
+      notify("Category summary CSV exported.");
+      return;
+    }
+
+    const file = buildInventoryExport(data, option.format, new Date(), scope);
+    downloadTextFile(file.content, file.filename, file.mimeType);
+    notify(`${option.format.toUpperCase()} report exported.`);
   };
 
   const handleMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -74,29 +146,28 @@ export function ExportMenu({
         onKeyDown={handleTriggerKeyDown}
       >
         <Icon name="download" />
-        Export
+        Export CSV
         <Icon name="chevron" className={`export-caret ${open ? "open" : ""}`} />
       </button>
       {open && (
         <div
           id={menuId}
-          className="export-menu"
+          className="export-menu export-menu-wide"
           role="menu"
-          aria-label="Export inventory format"
+          aria-label="Export inventory reports"
           onKeyDown={handleMenuKeyDown}
         >
-          <button type="button" role="menuitem" onClick={() => handleExport("csv")}>
-            <span>CSV (.csv)</span>
-            <small>Spreadsheet</small>
-          </button>
-          <button type="button" role="menuitem" onClick={() => handleExport("txt")}>
-            <span>Text (.txt)</span>
-            <small>Plain text</small>
-          </button>
-          <button type="button" role="menuitem" onClick={() => handleExport("json")}>
-            <span>JSON (.json)</span>
-            <small>Structured data</small>
-          </button>
+          {options.map((option) => (
+            <button
+              key={option.label}
+              type="button"
+              role="menuitem"
+              onClick={() => handleOption(option)}
+            >
+              <span>{option.label}</span>
+              <small>{option.hint}</small>
+            </button>
+          ))}
         </div>
       )}
     </div>

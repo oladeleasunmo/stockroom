@@ -8,6 +8,16 @@ export function money(value: number, currency = "GBP"): string {
   }).format(value);
 }
 
+export function optionalMoney(value: number | null | undefined, currency = "GBP"): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  return money(value, currency);
+}
+
+export function count(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  return Math.round(value).toLocaleString();
+}
+
 export function date(value: string): string {
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return "Invalid date";
