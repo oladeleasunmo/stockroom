@@ -24,17 +24,36 @@ export function createProduct(
   draft: ProductDraft,
   now = new Date().toISOString(),
 ): StoreData {
+  const productId = createId("prod");
+  const initialQty = Math.max(0, Math.floor(draft.quantity || 0));
   const nextProduct: Product = {
     ...draft,
+    quantity: initialQty,
     name: draft.name.trim(),
     sku: draft.sku.trim().toUpperCase(),
-    id: createId("prod"),
+    id: productId,
     createdAt: now,
     updatedAt: now,
   };
+
+  const nextMovements = [...data.movements];
+  if (initialQty > 0) {
+    nextMovements.unshift({
+      id: createId("mov"),
+      productId,
+      type: "incoming",
+      quantity: initialQty,
+      previousStock: 0,
+      updatedStock: initialQty,
+      date: now,
+      notes: "Opening stock upon product creation",
+    });
+  }
+
   return {
     ...data,
     products: [nextProduct, ...data.products],
+    movements: nextMovements,
   };
 }
 

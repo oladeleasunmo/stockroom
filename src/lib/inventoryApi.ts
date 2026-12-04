@@ -14,6 +14,134 @@ function formatError(error: unknown, fallback: string): string {
   return fallback;
 }
 
+export type MovementQueryOptions = {
+  pageSize?: number;
+  cursor?: { occurredAt: string; id: string } | null;
+  type?: string;
+  productId?: string;
+  startDate?: string;
+  endDate?: string;
+};
+
+export async function fetchWorkspaceMovementsPage(
+  workspaceId: string,
+  options: MovementQueryOptions = {},
+): Promise<
+  AuthActionResult<{
+    movements: StockMovement[];
+    nextCursor: { occurredAt: string; id: string } | null;
+    hasMore: boolean;
+  }>
+> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, error: UNCONFIGURED_ERROR };
+  }
+
+  const trimmedId = workspaceId.trim();
+  if (!trimmedId) {
+    return { ok: false, error: "Select a valid workspace." };
+  }
+
+  const pageSize = Math.max(1, Math.min(200, options.pageSize ?? 50));
+
+  try {
+    let query = supabase
+      .from("stock_movements")
+      .select("id, product_id, type, quantity, previous_stock, updated_stock, occurred_at, notes")
+      .eq("workspace_id", trimmedId);
+
+    if (options.type && options.type !== "all") {
+      query = query.eq("type", options.type);
+    }
+    if (options.productId && options.productId !== "all") {
+      query = query.eq("product_id", options.productId);
+    }
+    if (options.startDate) {
+      query = query.gte("occurred_at", options.startDate);
+    }
+    if (options.endDate) {
+      query = query.lte("occurred_at", options.endDate);
+    }
+
+    if (options.cursor) {
+      const { occurredAt, id } = options.cursor;
+      query = query.or(
+        `occurred_at.lt.${occurredAt},and(occurred_at.eq.${occurredAt},id.lt.${id})`,
+      );
+    }
+
+    const { data, error } = await query
+      .order("occurred_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(pageSize + 1);
+
+    if (error) {
+      return { ok: false, error: formatError(error, "Unable to load stock movements.") };
+    }
+
+    const rows = data ?? [];
+    const hasMore = rows.length > pageSize;
+    const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
+
+    const movements: StockMovement[] = pageRows.map((row) => ({
+      id: row.id,
+      workspaceId: trimmedId,
+      productId: row.product_id,
+      type: row.type as MovementType,
+      quantity: Number(row.quantity ?? 0),
+      previousStock: Number(row.previous_stock ?? 0),
+      updatedStock: Number(row.updated_stock ?? 0),
+      date: row.occurred_at,
+      notes: row.notes ?? "",
+    }));
+
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow ? { occurredAt: lastRow.occurred_at, id: lastRow.id } : null;
+
+    return {
+      ok: true,
+      data: {
+        movements,
+        nextCursor,
+        hasMore,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: formatError(err, "Unable to load stock movements.") };
+  }
+}
+
+export async function fetchAllWorkspaceMovements(
+  workspaceId: string,
+  options: Omit<MovementQueryOptions, "pageSize" | "cursor"> = {},
+): Promise<AuthActionResult<StockMovement[]>> {
+  const allMovements: StockMovement[] = [];
+  let cursor: { occurredAt: string; id: string } | null = null;
+  const batchSize = 1000;
+
+  while (true) {
+    const pageResult = await fetchWorkspaceMovementsPage(workspaceId, {
+      ...options,
+      pageSize: batchSize,
+      cursor,
+    });
+
+    if (!pageResult.ok) {
+      return { ok: false, error: pageResult.error };
+    }
+
+    allMovements.push(...pageResult.data.movements);
+
+    if (!pageResult.data.hasMore || !pageResult.data.nextCursor) {
+      break;
+    }
+    cursor = pageResult.data.nextCursor;
+  }
+
+  return { ok: true, data: allMovements };
+}
+
 export async function fetchWorkspaceInventory(workspaceId: string): Promise<
   AuthActionResult<{
     categories: Category[];
@@ -31,7 +159,7 @@ export async function fetchWorkspaceInventory(workspaceId: string): Promise<
   }
 
   try {
-    const [categoriesRes, productsRes] = await Promise.all([
+    const [categoriesRes, productsRes, movementsRes] = await Promise.all([
       supabase
         .from("categories")
         .select("id, name, description")
@@ -45,6 +173,13 @@ export async function fetchWorkspaceInventory(workspaceId: string): Promise<
         .eq("workspace_id", trimmedId)
         .is("archived_at", null)
         .order("name", { ascending: true }),
+      supabase
+        .from("stock_movements")
+        .select("id, product_id, type, quantity, previous_stock, updated_stock, occurred_at, notes")
+        .eq("workspace_id", trimmedId)
+        .order("occurred_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(0, 999),
     ]);
 
     if (categoriesRes.error) {
@@ -53,50 +188,8 @@ export async function fetchWorkspaceInventory(workspaceId: string): Promise<
     if (productsRes.error) {
       return { ok: false, error: formatError(productsRes.error, "Unable to load products.") };
     }
-
-    const pageSize = 1000;
-    const maxPages = 10;
-    const rawMovements: Array<{
-      id: string;
-      product_id: string;
-      type: string;
-      quantity: number;
-      previous_stock: number;
-      updated_stock: number;
-      occurred_at: string;
-      notes: string | null;
-    }> = [];
-    const seenMovementIds = new Set<string>();
-
-    for (let page = 0; page < maxPages; page += 1) {
-      const from = page * pageSize;
-      const to = from + pageSize - 1;
-      const movementsRes = await supabase
-        .from("stock_movements")
-        .select("id, product_id, type, quantity, previous_stock, updated_stock, occurred_at, notes")
-        .eq("workspace_id", trimmedId)
-        .order("occurred_at", { ascending: false })
-        .order("id", { ascending: false })
-        .range(from, to);
-
-      if (movementsRes.error) {
-        return {
-          ok: false,
-          error: formatError(movementsRes.error, "Unable to load stock movements."),
-        };
-      }
-
-      const batch = movementsRes.data ?? [];
-      for (const row of batch) {
-        if (!seenMovementIds.has(row.id)) {
-          seenMovementIds.add(row.id);
-          rawMovements.push(row);
-        }
-      }
-
-      if (batch.length < pageSize) {
-        break;
-      }
+    if (movementsRes.error) {
+      return { ok: false, error: formatError(movementsRes.error, "Unable to load stock movements.") };
     }
 
     const categories: Category[] = (categoriesRes.data ?? []).map((row) => ({
@@ -122,7 +215,7 @@ export async function fetchWorkspaceInventory(workspaceId: string): Promise<
       updatedAt: row.updated_at,
     }));
 
-    const movements: StockMovement[] = rawMovements.map((row) => ({
+    const movements: StockMovement[] = (movementsRes.data ?? []).map((row) => ({
       id: row.id,
       workspaceId: trimmedId,
       productId: row.product_id,
@@ -292,34 +385,34 @@ export async function createCloudProduct(
   const sku = input.sku.trim();
   const categoryId = input.categoryId?.trim() || null;
   const description = (input.description ?? "").trim();
-  const initialQuantity = Math.max(0, Math.floor(input.initialQuantity ?? 0));
-  const reorderLevel = Math.max(0, Math.floor(input.reorderLevel));
+  const initialQuantity = Number.isFinite(input.initialQuantity) ? Math.floor(input.initialQuantity!) : 0;
+  const unitCost = Number.isFinite(input.unitCost) ? input.unitCost : 0;
+  const sellingPrice = Number.isFinite(input.sellingPrice) ? input.sellingPrice : 0;
+  const reorderLevel = Number.isFinite(input.reorderLevel) ? Math.floor(input.reorderLevel) : 0;
 
   if (!trimmedWorkspaceId || !name || !sku) {
     return { ok: false, error: "Product name and SKU are required." };
   }
 
   try {
-    const { data, error } = await supabase
-      .from("products")
-      .insert({
-        workspace_id: trimmedWorkspaceId,
-        name,
-        sku,
-        category_id: categoryId,
-        description,
-        unit_cost: input.unitCost,
-        selling_price: input.sellingPrice,
-        quantity: initialQuantity,
-        reorder_level: reorderLevel,
-      })
-      .select(
-        "id, category_id, name, sku, description, unit_cost, selling_price, quantity, reorder_level, created_at, updated_at",
-      )
-      .single();
+    const { data, error } = await supabase.rpc("create_product", {
+      p_workspace_id: trimmedWorkspaceId,
+      p_name: name,
+      p_sku: sku,
+      p_category_id: categoryId,
+      p_description: description,
+      p_unit_cost: unitCost,
+      p_selling_price: sellingPrice,
+      p_initial_quantity: initialQuantity,
+      p_reorder_level: reorderLevel,
+    });
 
     if (error) {
       return { ok: false, error: formatError(error, "Unable to create product.") };
+    }
+
+    if (!data) {
+      return { ok: false, error: "Unable to create product." };
     }
 
     return {

@@ -5,10 +5,13 @@ import {
   createCloudCategory,
   createCloudProduct,
   deleteCloudCategory,
+  fetchAllWorkspaceMovements,
   fetchWorkspaceInventory,
+  fetchWorkspaceMovementsPage,
   recordCloudStockMovement,
   updateCloudCategory,
   updateCloudProduct,
+  type MovementQueryOptions,
 } from "@/lib/inventoryApi";
 import {
   isRestrictedWorkspaceMember,
@@ -86,6 +89,10 @@ export function useCloudInventory({
   settingsRef.current = buildCloudSettings(workspace, userName, userEmail);
   const fetchSeqRef = useRef(0);
 
+  const [movementHasMore, setMovementHasMore] = useState(false);
+  const [loadingMoreMovements, setLoadingMoreMovements] = useState(false);
+  const movementCursorRef = useRef<{ occurredAt: string; id: string } | null>(null);
+
   const reloadInventory = useCallback(async (targetWorkspaceId: string) => {
     const reqSeq = ++fetchSeqRef.current;
     setLoading(true);
@@ -119,10 +126,15 @@ export function useCloudInventory({
     setSelfCategoryAccess(restrictedMember ? matchedAccess : null);
 
     if (result.ok) {
+      const movements = result.data.movements;
+      const lastMov = movements[movements.length - 1];
+      movementCursorRef.current = lastMov ? { occurredAt: lastMov.date, id: lastMov.id } : null;
+      setMovementHasMore(movements.length >= 1000);
+
       const nextRawData: StoreData = {
         categories: result.data.categories,
         products: result.data.products,
-        movements: result.data.movements,
+        movements,
         settings: settingsRef.current,
       };
       setData(scopeStoreDataByCategoryAccess(nextRawData, membershipSnapshot, matchedAccess));
@@ -134,6 +146,58 @@ export function useCloudInventory({
 
     setLoading(false);
   }, []);
+
+  const loadMoreMovements = useCallback(
+    async (options?: MovementQueryOptions) => {
+      const targetWorkspaceId = activeWorkspaceIdRef.current;
+      if (!targetWorkspaceId || loadingMoreMovements || !movementCursorRef.current) return;
+      setLoadingMoreMovements(true);
+
+      const res = await fetchWorkspaceMovementsPage(targetWorkspaceId, {
+        ...options,
+        cursor: movementCursorRef.current,
+      });
+
+      if (activeWorkspaceIdRef.current !== targetWorkspaceId) {
+        setLoadingMoreMovements(false);
+        return;
+      }
+
+      if (res.ok) {
+        const membershipSnapshot = activeMembershipRef.current;
+        const nextMovements = [...data.movements, ...res.data.movements];
+        const seenIds = new Set<string>();
+        const dedupedMovements = nextMovements.filter((m) => {
+          if (seenIds.has(m.id)) return false;
+          seenIds.add(m.id);
+          return true;
+        });
+
+        const nextRawData: StoreData = {
+          ...data,
+          movements: dedupedMovements,
+        };
+        setData(
+          scopeStoreDataByCategoryAccess(nextRawData, membershipSnapshot, selfCategoryAccess),
+        );
+        setMovementHasMore(res.data.hasMore);
+        movementCursorRef.current = res.data.nextCursor;
+      } else {
+        onNotifyErrorRef.current?.(res.error);
+      }
+      setLoadingMoreMovements(false);
+    },
+    [data, loadingMoreMovements, selfCategoryAccess],
+  );
+
+  const fetchAllMovements = useCallback(
+    async (options?: Omit<MovementQueryOptions, "pageSize" | "cursor">) => {
+      const targetWorkspaceId = activeWorkspaceIdRef.current;
+      if (!targetWorkspaceId) return { ok: false as const, error: "No active workspace." };
+      return fetchAllWorkspaceMovements(targetWorkspaceId, options);
+    },
+    [],
+  );
 
   useEffect(() => {
     fetchSeqRef.current += 1;
@@ -352,5 +416,9 @@ export function useCloudInventory({
     editProduct,
     archiveProduct,
     recordMovement,
+    movementHasMore,
+    loadingMoreMovements,
+    loadMoreMovements,
+    fetchAllMovements,
   };
 }
