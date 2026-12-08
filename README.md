@@ -22,6 +22,12 @@ The repository includes two interface previews:
 
 Stockroom supports a local demo mode as well as an authenticated cloud workspace mode. The local demo is separate from cloud data, so trying the interface does not require connecting a Supabase project.
 
+### Virtual demonstration
+
+**[Open the live Stockroom website](https://stockroom-navy.vercel.app)**
+
+The production site is deployed on Vercel from the `main` branch. The local demo can be explored without signing in; cloud workspace features require the configured Supabase project and a user account.
+
 ---
 
 ## What I built
@@ -183,7 +189,7 @@ npm run build
 
 The recorded development verification completed with **68 passing tests**, a clean TypeScript check, and a successful production build. These checks cover areas including analytics, reports, workspace privacy, category permissions, invitations, product creation, profile editing, and movement-history pagination.
 
-The test suite is useful for regression checks, but it does not replace testing against a live Supabase project. Remote database execution and a complete production deployment are not claimed by this repository documentation.
+The test suite is useful for regression checks, but it does not replace testing against a live Supabase project. The Vercel production build completed successfully and the site is deployed. A full live Supabase end-to-end smoke test, including authentication redirects and invitation flows, remains a separate verification step.
 
 ---
 
