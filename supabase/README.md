@@ -77,7 +77,7 @@ PIN-based operator sessions and trusted audit-log writes remain reserved for fut
 
 - **LocalStorage (`stockroom-demo-v2`)**: Client-side LocalStorage remains active for offline/demo operation.
 - **Backup Envelope**: Preserves `{ app: "stockroom", version: 1 }` format; Cloud JSON backups retrieve the complete movement history rather than only the recent dashboard window.
-- **Movement History**: Cloud movement history uses cursor pagination ordered by `(occurred_at DESC, id DESC)`. Migration `20261207000001_optimize_stock_movement_pagination.sql` adds the matching workspace-scoped composite index.
+- **Movement History**: Cloud movement history uses cursor pagination ordered by `(occurred_at DESC, id DESC)`. Migration `20261207000001_optimize_stock_movement_pagination.sql` adds `stock_movements_workspace_occurred_id_idx` on `(workspace_id, occurred_at DESC, id DESC)`.
 - **Legacy IDs**: `legacy_id text` columns on `categories`, `products`, and `stock_movements` allow lossless mapping of string IDs (`cat-...`, `prod-...`, `mov-...`) to cloud UUIDs during future cloud migration.
 - **Currencies**: Currency settings accept any valid currency code string matching the existing application's flexibility.
 
