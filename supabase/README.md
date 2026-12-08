@@ -1,6 +1,6 @@
-# Stockroom SaaS Database Schema & Architecture Guide (v1.3)
+# Stockroom SaaS Database Schema & Architecture Guide (v1.4)
 
-This directory contains the production-ready PostgreSQL database migration and architecture specification for migrating Stockroom from LocalStorage to a secure multi-tenant SaaS architecture on Supabase.
+This directory contains the PostgreSQL migrations and architecture notes for Stockroom's multi-tenant Supabase backend. Local Demo remains a separate LocalStorage-backed mode.
 
 ---
 
@@ -20,8 +20,8 @@ Every table enforces Row Level Security (RLS) with default-deny policies.
 | `pin_user_category_access` | Workspace Members | Owners / Admins | Owners / Admins | Owners / Admins | Composite FK to `categories(workspace_id, id)` |
 | `pin_users` | Workspace Members | Owners / Admins | Owners / Admins | Owners / Admins | Hashed PINs (`pin_hash`); restricted from client exposure |
 | `pin_sessions` | Workspace Members | Trusted Server / Edge | Trusted Server / Edge | Trusted Server / Edge | Revocable temporary operator sessions |
-| `products` | Scoped Members | Permitted Staff/Admin | Permitted Staff/Admin | Permitted Staff/Admin (0 movements) | Active SKU uniqueness; `archived_at` support & move history protection |
-| `stock_movements` | Scoped Members | **Blocked (`WITH CHECK (false)`)** | **Blocked** | **Blocked** | Immutable audit ledger written exclusively via `record_stock_movement` RPC (joins products safely) |
+| `products` | Scoped Members | Permitted Staff/Admin | Permitted Staff/Admin | **Blocked for direct client DELETE** | Active SKU uniqueness; archival through `archive_product`; movement history is preserved |
+| `stock_movements` | Scoped Members | **Blocked (`WITH CHECK (false)`)** | **Blocked** | **Blocked** | Immutable ledger written through `record_stock_movement`; opening stock is recorded atomically by `create_product` |
 | `audit_logs` | Owners / Admins | **Blocked (`WITH CHECK (false)`)** | **Blocked** | **Blocked** | Administrative event log |
 
 ---
@@ -59,21 +59,25 @@ The `record_stock_movement` function provides robust inventory safety:
 
 ---
 
-## 5. Unfinished Workflows (Reserved for Trusted Server-Side Operations)
+## 5. RPC Workflows & Trusted Operations
 
-The following workflows require trusted server-side execution (Supabase Edge Functions / Admin RPCs) and are not directly exposed to standard client RLS:
-- Profile creation and synchronization upon Supabase Auth signup.
-- Workspace creation and initial owner bootstrap.
-- Invitation creation, cryptographic token hashing, and email acceptance.
-- PIN login, cryptographic hashing (Argon2id/scrypt), and session issuance.
-- Trusted audit-log recording.
+The following application workflows are implemented through database triggers, security-definer RPCs, and Storage policies rather than unrestricted client table writes:
+- Profile creation on Auth signup and workspace onboarding/listing.
+- Workspace invitation creation, listing, revocation, and acceptance, including hashed invitation tokens and authenticated-email checks.
+- Member role/status updates and category-access management through permission-checked RPCs.
+- Product creation through `create_product`, which records opening stock in the movement ledger atomically when the initial quantity is greater than zero.
+- Stock changes through `record_stock_movement` and product archival through `archive_product`.
+- Profile avatar upload and removal through the `avatars` Storage bucket and owner-scoped policies.
+
+PIN-based operator sessions and trusted audit-log writes remain reserved for future server-side workflows; they are not presented as completed client features.
 
 ---
 
 ## 6. Migration and Legacy Compatibility
 
 - **LocalStorage (`stockroom-demo-v2`)**: Client-side LocalStorage remains active for offline/demo operation.
-- **Backup Envelope**: Preserves `{ app: "stockroom", version: 1 }` format.
+- **Backup Envelope**: Preserves `{ app: "stockroom", version: 1 }` format; Cloud JSON backups retrieve the complete movement history rather than only the recent dashboard window.
+- **Movement History**: Cloud movement history uses cursor pagination ordered by `(occurred_at DESC, id DESC)`. Migration `20261207000001_optimize_stock_movement_pagination.sql` adds the matching workspace-scoped composite index.
 - **Legacy IDs**: `legacy_id text` columns on `categories`, `products`, and `stock_movements` allow lossless mapping of string IDs (`cat-...`, `prod-...`, `mov-...`) to cloud UUIDs during future cloud migration.
 - **Currencies**: Currency settings accept any valid currency code string matching the existing application's flexibility.
 

@@ -11,7 +11,6 @@ import {
 import type {
   AuthActionResult,
   CategoryScope,
-  CreateWorkspaceInvitationResultData,
   MembershipStatus,
   UpdateMemberCategoryAccessResultData,
   UpdateWorkspaceMemberResultData,
@@ -32,11 +31,6 @@ const ROLE_LABELS: Record<WorkspaceRole, string> = {
 const DEFAULT_CATEGORY_RESULT: AuthActionResult<UpdateMemberCategoryAccessResultData> = {
   ok: false,
   error: "Category permission management is unavailable.",
-};
-
-const DEFAULT_INVITE_RESULT: AuthActionResult<CreateWorkspaceInvitationResultData> = {
-  ok: false,
-  error: "Invitation management is unavailable.",
 };
 
 type PendingMemberAction =

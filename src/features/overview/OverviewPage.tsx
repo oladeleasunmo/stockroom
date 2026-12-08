@@ -105,7 +105,7 @@ export function OverviewPage({
     [filteredMovements],
   );
 
-  const { items: categoryValues, maxValue: maxCategoryValue } = useMemo(
+  const { items: categoryValues } = useMemo(
     () => calculateCategoryValueDistribution(categories, activeProducts),
     [categories, activeProducts],
   );

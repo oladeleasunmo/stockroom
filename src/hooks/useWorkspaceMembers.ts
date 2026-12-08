@@ -13,7 +13,6 @@ import {
 import type {
   AuthActionResult,
   CategoryScope,
-  CreateWorkspaceInvitationInput,
   CreateWorkspaceInvitationResultData,
   MembershipStatus,
   UpdateMemberCategoryAccessResultData,
