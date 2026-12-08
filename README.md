@@ -14,13 +14,39 @@ Those questions shaped the way I approached this project. Stockroom became a way
 
 ## A look at the application
 
-The repository includes two interface previews:
+Stockroom supports a local demo mode as well as authenticated cloud workspaces. The screens below show the main workflows, from the inventory overview to stock tracking, reporting, and workspace configuration.
 
-![Stockroom application preview](public/assets/aistudio/image_3ae2b4f8.png)
+### Overview dashboard
 
-![Stockroom application preview — alternate view](public/assets/aistudio/image__1__b2ec0077.png)
+A snapshot of inventory health, stock value, and recent activity.
 
-Stockroom supports a local demo mode as well as an authenticated cloud workspace mode. The local demo is separate from cloud data, so trying the interface does not require connecting a Supabase project.
+![Stockroom overview dashboard](public/assets/overview-dashboard.webp)
+
+### Product management
+
+The product catalogue, with stock levels and the information needed to manage each item.
+
+![Stockroom product management](public/assets/product-management.webp)
+
+### Stock movement history
+
+A record of incoming stock, outgoing stock, and adjustments.
+
+![Stockroom stock movement history](public/assets/stock-movement-history.webp)
+
+### Reports and analytics
+
+A view of inventory performance and movement activity across a selected period.
+
+![Stockroom reports and analytics](public/assets/reports-analytics.webp)
+
+### Workspace settings and backups
+
+Workspace configuration alongside the tools for importing and exporting data.
+
+![Stockroom workspace settings and backups](public/assets/workspace-settings.webp)
+
+The local demo is separate from cloud data, so the interface can be explored without connecting a Supabase project.
 
 ### Virtual demonstration
 
