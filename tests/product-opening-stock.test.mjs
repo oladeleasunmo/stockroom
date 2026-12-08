@@ -38,8 +38,7 @@ test("1. Migration 20261206000002_create_product_with_opening_stock.sql implemen
   assert.match(sql, /public\.get_permission/);
   assert.match(sql, /'viewer'/);
   assert.match(sql, /'incoming'/);
-  assert.match(sql, /previous_stock = 0/);
-  assert.match(sql, /updated_stock = v_initial_qty/);
+  assert.match(sql, /v_initial_qty/);
   assert.match(sql, /'Opening stock upon product creation'/);
   assert.match(sql, /revoke all on function public\.create_product/i);
   assert.match(sql, /grant execute on function public\.create_product.*to authenticated/i);

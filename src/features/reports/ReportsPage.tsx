@@ -1,5 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { PageHeader } from "@/components/layout/PageHeader";
+import { Button } from "@/components/ui/Button";
 import { Empty } from "@/components/ui/Empty";
 import { ExportMenu } from "@/components/ui/ExportMenu";
 import { Metric } from "@/components/ui/Metric";
@@ -13,6 +14,8 @@ import {
   filterMovementsByDateRange,
   getActiveProducts,
   resolveDateRangeWindow,
+  resolveQueryDateBounds,
+  toDateKey,
   type DateRangeFilter,
   type DateRangePreset,
   type MovementGranularity,
@@ -21,12 +24,13 @@ import { dateTime, getCategoryName, getProductDisplay, money } from "@/lib/forma
 import { downloadTextFile } from "@/lib/download";
 import {
   buildCategoriesCsvExport,
-  buildMovementsCsvExport,
   buildProductsCsvExport,
+  buildWorkspaceMovementsCsvExport,
+  type FetchAllMovementsForExportFn,
   type ProductHealthFilter,
 } from "@/lib/inventoryExport";
 import { approachingReorderCeiling } from "@/lib/stock";
-import type { Product, StoreData } from "@/types/inventory";
+import type { Product, StoreData, StockMovement } from "@/types/inventory";
 import type { NotifyFn } from "@/types/ui";
 
 const CHART_PALETTE = [
@@ -41,6 +45,9 @@ const CHART_PALETTE = [
 interface ReportsPageProps {
   data: StoreData;
   notify: NotifyFn;
+  workspaceId?: string;
+  isCloudMode?: boolean;
+  fetchAllMovements?: FetchAllMovementsForExportFn;
 }
 
 const PRESET_OPTIONS: Array<{ value: DateRangePreset; label: string }> = [
@@ -60,28 +67,112 @@ function formatSigned(value: number): string {
   return "0";
 }
 
-export function ReportsPage({ data, notify }: ReportsPageProps) {
+export function ReportsPage({
+  data,
+  notify,
+  workspaceId,
+  isCloudMode,
+  fetchAllMovements,
+}: ReportsPageProps) {
   const [range, setRange] = useState<DateRangeFilter>({ preset: "30" });
   const [granularity, setGranularity] = useState<MovementGranularity>("daily");
   const [healthTab, setHealthTab] = useState<HealthTab>("attention");
+  const [reportMovements, setReportMovements] = useState<StockMovement[]>(() =>
+    isCloudMode ? [] : data.movements,
+  );
+  const [loadingReportMovements, setLoadingReportMovements] = useState(Boolean(isCloudMode));
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
+  const [exportingMovements, setExportingMovements] = useState(false);
+  const exportingMovementsRef = useRef(false);
+  const reportFetchSeqRef = useRef(0);
 
-  const activeProducts = useMemo(() => getActiveProducts(data.products), [data.products]);
-
-  const overview = useMemo(() => calculateStockOverview(activeProducts), [activeProducts]);
-
-  const rangeWindow = useMemo(
-    () => resolveDateRangeWindow(range, data.movements),
-    [range, data.movements],
+  const activeProducts = useMemo(
+    () => getActiveProducts(data.products, workspaceId),
+    [data.products, workspaceId],
   );
 
+  const overview = useMemo(
+    () => calculateStockOverview(activeProducts, workspaceId),
+    [activeProducts, workspaceId],
+  );
+
+  const queryBounds = useMemo(() => resolveQueryDateBounds(range), [range]);
+
+  const effectiveMovements = isCloudMode ? reportMovements : data.movements;
+
+  const rangeWindow = useMemo(
+    () => resolveDateRangeWindow(range, effectiveMovements, { workspaceId }),
+    [range, effectiveMovements, workspaceId],
+  );
+
+  useEffect(() => {
+    const reqSeq = ++reportFetchSeqRef.current;
+
+    if (!isCloudMode) {
+      setReportMovements(data.movements);
+      setLoadingReportMovements(false);
+      setReportError(null);
+      return;
+    }
+
+    if (!workspaceId || !fetchAllMovements) {
+      setReportMovements([]);
+      setLoadingReportMovements(false);
+      setReportError("Workspace connection is unavailable.");
+      return;
+    }
+
+    if (queryBounds.isIncompleteCustomRange) {
+      setReportMovements([]);
+      setLoadingReportMovements(false);
+      setReportError(null);
+      return;
+    }
+
+    let active = true;
+    setLoadingReportMovements(true);
+    setReportError(null);
+
+    void (async () => {
+      const res = await fetchAllMovements({
+        startDate: queryBounds.startIso,
+        endDateExclusive: queryBounds.endExclusiveIso,
+      });
+      if (!active || reportFetchSeqRef.current !== reqSeq) return;
+
+      if (res.ok && res.data) {
+        setReportMovements(res.data);
+        setReportError(null);
+      } else {
+        setReportMovements([]);
+        setReportError(res.error ?? "Unable to load historical movements for this reporting period.");
+      }
+      setLoadingReportMovements(false);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [
+    isCloudMode,
+    workspaceId,
+    fetchAllMovements,
+    queryBounds.startIso,
+    queryBounds.endExclusiveIso,
+    queryBounds.isIncompleteCustomRange,
+    data.movements,
+    retrySeq,
+  ]);
+
   const filteredMovements = useMemo(
-    () => filterMovementsByDateRange(data.movements, range),
-    [data.movements, range],
+    () => filterMovementsByDateRange(effectiveMovements, range, { workspaceId }),
+    [effectiveMovements, range, workspaceId],
   );
 
   const movementSummary = useMemo(
-    () => calculateMovementSummary(filteredMovements),
-    [filteredMovements],
+    () => calculateMovementSummary(filteredMovements, workspaceId),
+    [filteredMovements, workspaceId],
   );
 
   const adjustmentHistory = useMemo(
@@ -93,13 +184,13 @@ export function ReportsPage({ data, notify }: ReportsPageProps) {
   );
 
   const topMovedProducts = useMemo(
-    () => calculateTopMovedProducts(filteredMovements, data.products, 8),
-    [filteredMovements, data.products],
+    () => calculateTopMovedProducts(filteredMovements, data.products, 8, workspaceId),
+    [filteredMovements, data.products, workspaceId],
   );
 
   const categoryAnalytics = useMemo(
-    () => calculateCategoryAnalytics(data.categories, activeProducts),
-    [data.categories, activeProducts],
+    () => calculateCategoryAnalytics(data.categories, activeProducts, workspaceId),
+    [data.categories, activeProducts, workspaceId],
   );
 
   const healthItems: Array<{ product: Product; badgeLabel?: string }> = useMemo(() => {
@@ -130,7 +221,7 @@ export function ReportsPage({ data, notify }: ReportsPageProps) {
 
   const handleSelectPreset = (preset: DateRangePreset) => {
     if (preset === "custom") {
-      const todayKey = new Date().toISOString().slice(0, 10);
+      const todayKey = toDateKey(new Date()) ?? new Date().toISOString().slice(0, 10);
       setRange({
         preset: "custom",
         startDate: range.startDate ?? rangeWindow.startKey ?? todayKey,
@@ -143,18 +234,38 @@ export function ReportsPage({ data, notify }: ReportsPageProps) {
 
   const quickCsvExport = (kind: "movements" | "products" | "categories") => {
     if (kind === "movements") {
-      const file = buildMovementsCsvExport(data, { range });
-      downloadTextFile(file.content, file.filename, file.mimeType);
-      notify("Stock movements CSV exported.");
+      if (exportingMovementsRef.current) return;
+      exportingMovementsRef.current = true;
+      setExportingMovements(true);
+      void (async () => {
+        try {
+          const result = await buildWorkspaceMovementsCsvExport({
+            data,
+            range,
+            workspaceId,
+            isCloudMode,
+            fetchAllMovements,
+          });
+          if (!result.ok) {
+            notify(result.error, "error");
+            return;
+          }
+          downloadTextFile(result.data.content, result.data.filename, result.data.mimeType);
+          notify("Stock movements CSV exported.");
+        } finally {
+          exportingMovementsRef.current = false;
+          setExportingMovements(false);
+        }
+      })();
       return;
     }
     if (kind === "products") {
-      const file = buildProductsCsvExport(data, { healthFilter: exportHealthFilter });
+      const file = buildProductsCsvExport(data, { healthFilter: exportHealthFilter, workspaceId });
       downloadTextFile(file.content, file.filename, file.mimeType);
       notify("Product inventory CSV exported.");
       return;
     }
-    const file = buildCategoriesCsvExport(data);
+    const file = buildCategoriesCsvExport(data, { workspaceId });
     downloadTextFile(file.content, file.filename, file.mimeType);
     notify("Category summary CSV exported.");
   };
@@ -164,7 +275,15 @@ export function ReportsPage({ data, notify }: ReportsPageProps) {
       <PageHeader
         page="reports"
         action={
-          <ExportMenu data={data} notify={notify} range={range} healthFilter={exportHealthFilter} />
+          <ExportMenu
+            data={isCloudMode ? { ...data, movements: reportMovements } : data}
+            notify={notify}
+            range={range}
+            healthFilter={exportHealthFilter}
+            workspaceId={workspaceId}
+            isCloudMode={isCloudMode}
+            fetchAllMovements={fetchAllMovements}
+          />
         }
       />
 
@@ -261,145 +380,176 @@ export function ReportsPage({ data, notify }: ReportsPageProps) {
       </section>
 
       <div className="reports-stack">
-        <MovementActivityChart
-          movements={data.movements}
-          granularity={granularity}
-          onGranularityChange={setGranularity}
-          range={range}
-          title="Movement analytics"
-          subtitle="Incoming receipts, outgoing dispatches, net stock change, and adjustments for the active period"
-        />
-
-        <div className="reports-two-col">
-          <section className="panel">
+        {isCloudMode && reportError ? (
+          <section className="panel" role="alert">
             <div className="panel-head">
               <div>
-                <h2>Most frequently moved products</h2>
-                <p>Ranked by incoming + outgoing volume in {rangeWindow.periodLabel}</p>
+                <h2>Unable to load historical movement analytics</h2>
+                <p>{reportError}</p>
               </div>
-              <button
+              <Button
                 type="button"
-                className="text-button"
-                onClick={() => quickCsvExport("movements")}
+                variant="secondary"
+                icon="refresh"
+                onClick={() => setRetrySeq((seq) => seq + 1)}
               >
-                Export movements CSV
-              </button>
+                Retry
+              </Button>
             </div>
-            {topMovedProducts.length ? (
-              <div className="table-wrap reports-table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Product</th>
-                      <th className="num-col">In</th>
-                      <th className="num-col">Out</th>
-                      <th className="num-col">Volume</th>
-                      <th className="num-col">Net</th>
-                      <th className="num-col">Events</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {topMovedProducts.map((row) => (
-                      <tr key={row.productId}>
-                        <td>
-                          <div className="report-item-title">
-                            <strong>{row.productName}</strong>
+          </section>
+        ) : isCloudMode && loadingReportMovements ? (
+          <section className="panel" role="status" aria-live="polite">
+            <div className="panel-head">
+              <div>
+                <h2>Movement analytics</h2>
+                <p>Loading complete historical movements for {rangeWindow.periodLabel}…</p>
+              </div>
+            </div>
+          </section>
+        ) : (
+          <>
+            <MovementActivityChart
+              movements={effectiveMovements}
+              granularity={granularity}
+              onGranularityChange={setGranularity}
+              range={range}
+              title="Movement analytics"
+              subtitle="Incoming receipts, outgoing dispatches, net stock change, and adjustments for the active period"
+            />
+
+            <div className="reports-two-col">
+              <section className="panel">
+                <div className="panel-head">
+                  <div>
+                    <h2>Most frequently moved products</h2>
+                    <p>Ranked by incoming + outgoing volume in {rangeWindow.periodLabel}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="text-button"
+                    disabled={exportingMovements}
+                    onClick={() => quickCsvExport("movements")}
+                  >
+                    {exportingMovements ? "Exporting CSV…" : "Export movements CSV"}
+                  </button>
+                </div>
+                {topMovedProducts.length ? (
+                  <div className="table-wrap reports-table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Product</th>
+                          <th className="num-col">In</th>
+                          <th className="num-col">Out</th>
+                          <th className="num-col">Volume</th>
+                          <th className="num-col">Net</th>
+                          <th className="num-col">Events</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {topMovedProducts.map((row) => (
+                          <tr key={row.productId}>
+                            <td>
+                              <div className="report-item-title">
+                                <strong>{row.productName}</strong>
+                                <small>
+                                  {row.sku}
+                                  {!row.isActiveProduct ? " · Archived/removed" : ""}
+                                </small>
+                              </div>
+                            </td>
+                            <td className="num-col tabular-nums tone-in">
+                              +{row.incoming.toLocaleString()}
+                            </td>
+                            <td className="num-col tabular-nums tone-out">
+                              −{row.outgoing.toLocaleString()}
+                            </td>
+                            <td className="num-col tabular-nums">
+                              <strong>{row.totalVolume.toLocaleString()}</strong>
+                            </td>
+                            <td
+                              className={`num-col tabular-nums ${
+                                row.netChange > 0
+                                  ? "tone-positive"
+                                  : row.netChange < 0
+                                    ? "tone-negative"
+                                    : ""
+                              }`}
+                            >
+                              {formatSigned(row.netChange)}
+                            </td>
+                            <td className="num-col tabular-nums">
+                              {row.movementCount.toLocaleString()}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <Empty
+                    compact
+                    title="No product movements in period"
+                    text="Try expanding the reporting period or recording stock receipts and dispatches."
+                  />
+                )}
+              </section>
+
+              <section className="panel">
+                <div className="panel-head">
+                  <div>
+                    <h2>Adjustment history</h2>
+                    <p>
+                      {movementSummary.adjustmentCount > 0
+                        ? `${movementSummary.adjustmentCount} adjustments · ${formatSigned(movementSummary.adjustmentNet)} net units (tracked separately from receipts/dispatches)`
+                        : "Manual stock corrections tracked separately from incoming and outgoing"}
+                    </p>
+                  </div>
+                </div>
+                {adjustmentHistory.length ? (
+                  <div className="adjustment-list">
+                    {adjustmentHistory.slice(0, 10).map((movement) => {
+                      const { name, sku } = getProductDisplay(data.products, movement.productId);
+                      return (
+                        <div className="adjustment-row" key={movement.id}>
+                          <div>
+                            <strong>{name}</strong>
                             <small>
-                              {row.sku}
-                              {!row.isActiveProduct ? " · Archived/removed" : ""}
+                              {sku} · {movement.notes || "—"}
                             </small>
                           </div>
-                        </td>
-                        <td className="num-col tabular-nums tone-in">
-                          +{row.incoming.toLocaleString()}
-                        </td>
-                        <td className="num-col tabular-nums tone-out">
-                          −{row.outgoing.toLocaleString()}
-                        </td>
-                        <td className="num-col tabular-nums">
-                          <strong>{row.totalVolume.toLocaleString()}</strong>
-                        </td>
-                        <td
-                          className={`num-col tabular-nums ${
-                            row.netChange > 0
-                              ? "tone-positive"
-                              : row.netChange < 0
-                                ? "tone-negative"
-                                : ""
-                          }`}
-                        >
-                          {formatSigned(row.netChange)}
-                        </td>
-                        <td className="num-col tabular-nums">
-                          {row.movementCount.toLocaleString()}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <Empty
-                compact
-                title="No product movements in period"
-                text="Try expanding the reporting period or recording stock receipts and dispatches."
-              />
-            )}
-          </section>
-
-          <section className="panel">
-            <div className="panel-head">
-              <div>
-                <h2>Adjustment history</h2>
-                <p>
-                  {movementSummary.adjustmentCount > 0
-                    ? `${movementSummary.adjustmentCount} adjustments · ${formatSigned(movementSummary.adjustmentNet)} net units (tracked separately from receipts/dispatches)`
-                    : "Manual stock corrections tracked separately from incoming and outgoing"}
-                </p>
-              </div>
+                          <div className="adjustment-delta tabular-nums">
+                            <strong
+                              className={
+                                movement.quantity > 0
+                                  ? "tone-positive"
+                                  : movement.quantity < 0
+                                    ? "tone-negative"
+                                    : ""
+                              }
+                            >
+                              {formatSigned(movement.quantity)} units
+                            </strong>
+                            <small>
+                              {movement.previousStock.toLocaleString()} →{" "}
+                              {movement.updatedStock.toLocaleString()} · {dateTime(movement.date)}
+                            </small>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <Empty
+                    compact
+                    title="No adjustments in period"
+                    text="Stock-count reconciliations and manual adjustments appear here separately from incoming and outgoing movements."
+                  />
+                )}
+              </section>
             </div>
-            {adjustmentHistory.length ? (
-              <div className="adjustment-list">
-                {adjustmentHistory.slice(0, 10).map((movement) => {
-                  const { name, sku } = getProductDisplay(data.products, movement.productId);
-                  return (
-                    <div className="adjustment-row" key={movement.id}>
-                      <div>
-                        <strong>{name}</strong>
-                        <small>
-                          {sku} · {movement.notes || "—"}
-                        </small>
-                      </div>
-                      <div className="adjustment-delta tabular-nums">
-                        <strong
-                          className={
-                            movement.quantity > 0
-                              ? "tone-positive"
-                              : movement.quantity < 0
-                                ? "tone-negative"
-                                : ""
-                          }
-                        >
-                          {formatSigned(movement.quantity)} units
-                        </strong>
-                        <small>
-                          {movement.previousStock.toLocaleString()} →{" "}
-                          {movement.updatedStock.toLocaleString()} · {dateTime(movement.date)}
-                        </small>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <Empty
-                compact
-                title="No adjustments in period"
-                text="Stock-count reconciliations and manual adjustments appear here separately from incoming and outgoing movements."
-              />
-            )}
-          </section>
-        </div>
+          </>
+        )}
 
         <section className="panel">
           <div className="panel-head">

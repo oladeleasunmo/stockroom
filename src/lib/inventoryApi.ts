@@ -1,3 +1,4 @@
+import { addDaysToDateKey, dateKeyStartToUtcIso, isValidDateKey } from "@/lib/analytics";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
 import type { AuthActionResult } from "@/types/auth";
 import type { Category, MovementType, Product, StockMovement } from "@/types/inventory";
@@ -14,26 +15,42 @@ function formatError(error: unknown, fallback: string): string {
   return fallback;
 }
 
+export type MovementCursor = { occurredAt: string; id: string };
+
 export type MovementQueryOptions = {
   pageSize?: number;
-  cursor?: { occurredAt: string; id: string } | null;
+  cursor?: MovementCursor | null;
   type?: string;
   productId?: string;
   startDate?: string;
   endDate?: string;
+  endDateExclusive?: string;
 };
+
+export function normalizeCursorTimestamp(occurredAt: string): string {
+  const trimmed = occurredAt.trim();
+  // Normalize UTC offsets like +00:00 or +00 to Z while preserving full fractional second precision
+  return trimmed.replace(/([+-]00(?::?00)?)$/, "Z");
+}
+
+export function buildMovementCursorFilter(cursor: MovementCursor): string {
+  const ts = normalizeCursorTimestamp(cursor.occurredAt).replaceAll('"', '\\"');
+  const id = cursor.id.trim().replaceAll('"', '\\"');
+  return `occurred_at.lt."${ts}",and(occurred_at.eq."${ts}",id.lt."${id}")`;
+}
 
 export async function fetchWorkspaceMovementsPage(
   workspaceId: string,
   options: MovementQueryOptions = {},
+  client: typeof supabase = supabase,
 ): Promise<
   AuthActionResult<{
     movements: StockMovement[];
-    nextCursor: { occurredAt: string; id: string } | null;
+    nextCursor: MovementCursor | null;
     hasMore: boolean;
   }>
 > {
-  if (!isSupabaseConfigured || !supabase) {
+  if ((!isSupabaseConfigured && client === supabase) || !client) {
     return { ok: false, error: UNCONFIGURED_ERROR };
   }
 
@@ -42,10 +59,11 @@ export async function fetchWorkspaceMovementsPage(
     return { ok: false, error: "Select a valid workspace." };
   }
 
-  const pageSize = Math.max(1, Math.min(200, options.pageSize ?? 50));
+  // Keep pageSize <= 500 so limit(pageSize + 1) stays well below PostgREST's default 1,000 max_rows
+  const pageSize = Math.max(1, Math.min(500, Math.floor(options.pageSize ?? 50)));
 
   try {
-    let query = supabase
+    let query = client
       .from("stock_movements")
       .select("id, product_id, type, quantity, previous_stock, updated_stock, occurred_at, notes")
       .eq("workspace_id", trimmedId);
@@ -57,17 +75,25 @@ export async function fetchWorkspaceMovementsPage(
       query = query.eq("product_id", options.productId);
     }
     if (options.startDate) {
-      query = query.gte("occurred_at", options.startDate);
-    }
-    if (options.endDate) {
-      query = query.lte("occurred_at", options.endDate);
+      const startIso = isValidDateKey(options.startDate)
+        ? dateKeyStartToUtcIso(options.startDate)
+        : options.startDate;
+      query = query.gte("occurred_at", startIso);
     }
 
-    if (options.cursor) {
-      const { occurredAt, id } = options.cursor;
-      query = query.or(
-        `occurred_at.lt.${occurredAt},and(occurred_at.eq.${occurredAt},id.lt.${id})`,
-      );
+    const endExclusive =
+      options.endDateExclusive ??
+      (options.endDate
+        ? isValidDateKey(options.endDate)
+          ? dateKeyStartToUtcIso(addDaysToDateKey(options.endDate, 1))
+          : options.endDate
+        : undefined);
+    if (endExclusive) {
+      query = query.lt("occurred_at", endExclusive);
+    }
+
+    if (options.cursor && options.cursor.occurredAt.trim() && options.cursor.id.trim()) {
+      query = query.or(buildMovementCursorFilter(options.cursor));
     }
 
     const { data, error } = await query
@@ -115,23 +141,34 @@ export async function fetchWorkspaceMovementsPage(
 export async function fetchAllWorkspaceMovements(
   workspaceId: string,
   options: Omit<MovementQueryOptions, "pageSize" | "cursor"> = {},
+  client: typeof supabase = supabase,
 ): Promise<AuthActionResult<StockMovement[]>> {
   const allMovements: StockMovement[] = [];
-  let cursor: { occurredAt: string; id: string } | null = null;
-  const batchSize = 1000;
+  const seenIds = new Set<string>();
+  let cursor: MovementCursor | null = null;
+  const batchSize = 500;
 
   while (true) {
-    const pageResult = await fetchWorkspaceMovementsPage(workspaceId, {
-      ...options,
-      pageSize: batchSize,
-      cursor,
-    });
+    const pageResult = await fetchWorkspaceMovementsPage(
+      workspaceId,
+      {
+        ...options,
+        pageSize: batchSize,
+        cursor,
+      },
+      client,
+    );
 
     if (!pageResult.ok) {
       return { ok: false, error: pageResult.error };
     }
 
-    allMovements.push(...pageResult.data.movements);
+    for (const movement of pageResult.data.movements) {
+      if (!seenIds.has(movement.id)) {
+        seenIds.add(movement.id);
+        allMovements.push(movement);
+      }
+    }
 
     if (!pageResult.data.hasMore || !pageResult.data.nextCursor) {
       break;
@@ -142,14 +179,21 @@ export async function fetchAllWorkspaceMovements(
   return { ok: true, data: allMovements };
 }
 
-export async function fetchWorkspaceInventory(workspaceId: string): Promise<
+export const INITIAL_MOVEMENTS_WINDOW = 1000;
+
+export async function fetchWorkspaceInventory(
+  workspaceId: string,
+  client: typeof supabase = supabase,
+): Promise<
   AuthActionResult<{
     categories: Category[];
     products: Product[];
     movements: StockMovement[];
+    totalMovementCount: number;
+    hasMoreMovements: boolean;
   }>
 > {
-  if (!isSupabaseConfigured || !supabase) {
+  if ((!isSupabaseConfigured && client === supabase) || !client) {
     return { ok: false, error: UNCONFIGURED_ERROR };
   }
 
@@ -160,12 +204,12 @@ export async function fetchWorkspaceInventory(workspaceId: string): Promise<
 
   try {
     const [categoriesRes, productsRes, movementsRes] = await Promise.all([
-      supabase
+      client
         .from("categories")
         .select("id, name, description")
         .eq("workspace_id", trimmedId)
         .order("name", { ascending: true }),
-      supabase
+      client
         .from("products")
         .select(
           "id, category_id, name, sku, description, unit_cost, selling_price, quantity, reorder_level, created_at, updated_at, archived_at",
@@ -173,13 +217,15 @@ export async function fetchWorkspaceInventory(workspaceId: string): Promise<
         .eq("workspace_id", trimmedId)
         .is("archived_at", null)
         .order("name", { ascending: true }),
-      supabase
+      client
         .from("stock_movements")
-        .select("id, product_id, type, quantity, previous_stock, updated_stock, occurred_at, notes")
+        .select("id, product_id, type, quantity, previous_stock, updated_stock, occurred_at, notes", {
+          count: "exact",
+        })
         .eq("workspace_id", trimmedId)
         .order("occurred_at", { ascending: false })
         .order("id", { ascending: false })
-        .range(0, 999),
+        .range(0, INITIAL_MOVEMENTS_WINDOW - 1),
     ]);
 
     if (categoriesRes.error) {
@@ -227,12 +273,19 @@ export async function fetchWorkspaceInventory(workspaceId: string): Promise<
       notes: row.notes ?? "",
     }));
 
+    const totalMovementCount =
+      typeof movementsRes.count === "number" ? movementsRes.count : movements.length;
+    const hasMoreMovements =
+      typeof movementsRes.count === "number" ? movementsRes.count > movements.length : false;
+
     return {
       ok: true,
       data: {
         categories,
         products,
         movements,
+        totalMovementCount,
+        hasMoreMovements,
       },
     };
   } catch (err) {

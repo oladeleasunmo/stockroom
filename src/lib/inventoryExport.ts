@@ -1,10 +1,11 @@
-import type { StoreData } from "../types/inventory";
+import type { StockMovement, StoreData } from "../types/inventory";
 import type { ExportFormat } from "../types/ui";
 import {
   calculateCategoryAnalytics,
   filterMovementsByDateRange,
   getActiveProducts,
   getScopedCategories,
+  resolveQueryDateBounds,
   toDateKey,
   type DateRangeFilter,
 } from "./analytics";
@@ -34,8 +35,26 @@ export type ExportScopeOptions = {
   healthFilter?: ProductHealthFilter;
 };
 
+const FORMULA_CONTROL_START_PATTERN = /^[\t\r]/;
+const FORMULA_LEADING_PATTERN = /^[\s\u0000-\u001f]*[=+\-@]/;
+
+export function sanitizeCsvCellValue(cell: unknown): string {
+  if (cell === null || cell === undefined) return "";
+  if (typeof cell === "number") {
+    return Number.isFinite(cell) ? String(cell) : "";
+  }
+  if (typeof cell === "boolean") {
+    return cell ? "true" : "false";
+  }
+  const str = String(cell);
+  if (FORMULA_CONTROL_START_PATTERN.test(str) || FORMULA_LEADING_PATTERN.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
 function escapeCsvCell(cell: unknown): string {
-  return `"${String(cell ?? "").replaceAll('"', '""')}"`;
+  return `"${sanitizeCsvCellValue(cell).replaceAll('"', '""')}"`;
 }
 
 function toCsv(rows: unknown[][]): string {
@@ -191,6 +210,71 @@ export function buildMovementsCsvExport(
     mimeType: "text/csv;charset=utf-8",
     filename: `stockroom-${workspaceSlug(data.settings.businessName)}-movements.csv`,
   };
+}
+
+export type FetchAllMovementsForExportFn = (options?: {
+  startDate?: string;
+  endDate?: string;
+  endDateExclusive?: string;
+}) => Promise<{ ok: boolean; data?: StockMovement[]; error?: string }>;
+
+export async function buildWorkspaceMovementsCsvExport({
+  data,
+  range,
+  workspaceId,
+  isCloudMode,
+  fetchAllMovements,
+  now,
+  timeZone,
+}: {
+  data: StoreData;
+  range?: DateRangeFilter | string;
+  workspaceId?: string;
+  isCloudMode?: boolean;
+  fetchAllMovements?: FetchAllMovementsForExportFn;
+  now?: Date;
+  timeZone?: string;
+}): Promise<{ ok: true; data: BuiltExportFile } | { ok: false; error: string }> {
+  const effectiveRange = range ?? { preset: "all" };
+  let movementsToExport = data.movements;
+
+  if (isCloudMode) {
+    if (!workspaceId || !fetchAllMovements) {
+      return {
+        ok: false,
+        error: "Unable to export stock movements because the active workspace is not ready.",
+      };
+    }
+
+    const bounds = resolveQueryDateBounds(effectiveRange, { now, timeZone });
+    if (bounds.isIncompleteCustomRange) {
+      return {
+        ok: false,
+        error: "Select both start and end dates before exporting stock movements.",
+      };
+    }
+
+    const res = await fetchAllMovements({
+      startDate: bounds.startIso,
+      endDateExclusive: bounds.endExclusiveIso,
+    });
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        error: res.error ?? "Unable to export stock movements.",
+      };
+    }
+    movementsToExport = res.data;
+  }
+
+  const exportData: StoreData = { ...data, movements: movementsToExport };
+  const file = buildMovementsCsvExport(exportData, {
+    range: effectiveRange,
+    workspaceId,
+    now,
+    timeZone,
+  });
+  return { ok: true, data: file };
 }
 
 export function buildCategoriesCsvExport(

@@ -1,4 +1,4 @@
-import { useId, type KeyboardEvent } from "react";
+import { useId, useRef, useState, type KeyboardEvent } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { useDismissibleMenu } from "@/hooks/useDismissibleMenu";
 import type { DateRangeFilter } from "@/lib/analytics";
@@ -6,8 +6,9 @@ import { downloadTextFile } from "@/lib/download";
 import {
   buildCategoriesCsvExport,
   buildInventoryExport,
-  buildMovementsCsvExport,
   buildProductsCsvExport,
+  buildWorkspaceMovementsCsvExport,
+  type FetchAllMovementsForExportFn,
   type ProductHealthFilter,
 } from "@/lib/inventoryExport";
 import type { StoreData } from "@/types/inventory";
@@ -25,20 +26,26 @@ export function ExportMenu({
   range,
   healthFilter = "all",
   workspaceId,
+  isCloudMode,
+  fetchAllMovements,
 }: {
   data: StoreData;
   notify: NotifyFn;
   range?: DateRangeFilter;
   healthFilter?: ProductHealthFilter;
   workspaceId?: string;
+  isCloudMode?: boolean;
+  fetchAllMovements?: FetchAllMovementsForExportFn;
 }) {
   const menuId = useId();
   const { open, setOpen, toggle, close, containerRef, triggerRef } = useDismissibleMenu();
+  const [exportingMovements, setExportingMovements] = useState(false);
+  const exportingMovementsRef = useRef(false);
 
   const options: ExportOption[] = [
     {
       kind: "movements-csv",
-      label: "Stock movements (.csv)",
+      label: exportingMovements ? "Exporting movements…" : "Stock movements (.csv)",
       hint: range && range.preset !== "all" ? "Filtered period" : "All movements",
     },
     {
@@ -70,9 +77,29 @@ export function ExportMenu({
     const scope = { range, healthFilter, workspaceId };
 
     if (option.kind === "movements-csv") {
-      const file = buildMovementsCsvExport(data, scope);
-      downloadTextFile(file.content, file.filename, file.mimeType);
-      notify("Stock movements CSV exported.");
+      if (exportingMovementsRef.current) return;
+      exportingMovementsRef.current = true;
+      setExportingMovements(true);
+      void (async () => {
+        try {
+          const result = await buildWorkspaceMovementsCsvExport({
+            data,
+            range,
+            workspaceId,
+            isCloudMode,
+            fetchAllMovements,
+          });
+          if (!result.ok) {
+            notify(result.error, "error");
+            return;
+          }
+          downloadTextFile(result.data.content, result.data.filename, result.data.mimeType);
+          notify("Stock movements CSV exported.");
+        } finally {
+          exportingMovementsRef.current = false;
+          setExportingMovements(false);
+        }
+      })();
       return;
     }
 

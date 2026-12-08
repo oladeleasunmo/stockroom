@@ -91,10 +91,18 @@ export function useCloudInventory({
 
   const [movementHasMore, setMovementHasMore] = useState(false);
   const [loadingMoreMovements, setLoadingMoreMovements] = useState(false);
+  const [movementLoadError, setMovementLoadError] = useState<string | null>(null);
+  const [totalMovementCount, setTotalMovementCount] = useState<number | null>(null);
   const movementCursorRef = useRef<{ occurredAt: string; id: string } | null>(null);
+  const loadingMoreRef = useRef(false);
+  const selfCategoryAccessRef = useRef<MemberCategoryAccessRecord | null>(null);
+  selfCategoryAccessRef.current = selfCategoryAccess;
 
   const reloadInventory = useCallback(async (targetWorkspaceId: string) => {
     const reqSeq = ++fetchSeqRef.current;
+    loadingMoreRef.current = false;
+    setLoadingMoreMovements(false);
+    setMovementLoadError(null);
     setLoading(true);
     setLoadError(null);
 
@@ -123,13 +131,17 @@ export function useCloudInventory({
           null)
         : null;
 
+    selfCategoryAccessRef.current = restrictedMember ? matchedAccess : null;
     setSelfCategoryAccess(restrictedMember ? matchedAccess : null);
 
     if (result.ok) {
       const movements = result.data.movements;
       const lastMov = movements[movements.length - 1];
-      movementCursorRef.current = lastMov ? { occurredAt: lastMov.date, id: lastMov.id } : null;
-      setMovementHasMore(movements.length >= 1000);
+      const hasMore = result.data.hasMoreMovements;
+      movementCursorRef.current =
+        hasMore && lastMov ? { occurredAt: lastMov.date, id: lastMov.id } : null;
+      setMovementHasMore(hasMore);
+      setTotalMovementCount(result.data.totalMovementCount);
 
       const nextRawData: StoreData = {
         categories: result.data.categories,
@@ -150,44 +162,75 @@ export function useCloudInventory({
   const loadMoreMovements = useCallback(
     async (options?: MovementQueryOptions) => {
       const targetWorkspaceId = activeWorkspaceIdRef.current;
-      if (!targetWorkspaceId || loadingMoreMovements || !movementCursorRef.current) return;
+      const cursorSnapshot = movementCursorRef.current;
+      if (!targetWorkspaceId || loadingMoreRef.current || !cursorSnapshot) return;
+
+      const reqSeq = fetchSeqRef.current;
+      loadingMoreRef.current = true;
       setLoadingMoreMovements(true);
+      setMovementLoadError(null);
 
-      const res = await fetchWorkspaceMovementsPage(targetWorkspaceId, {
-        ...options,
-        cursor: movementCursorRef.current,
-      });
-
-      if (activeWorkspaceIdRef.current !== targetWorkspaceId) {
-        setLoadingMoreMovements(false);
-        return;
-      }
-
-      if (res.ok) {
-        const membershipSnapshot = activeMembershipRef.current;
-        const nextMovements = [...data.movements, ...res.data.movements];
-        const seenIds = new Set<string>();
-        const dedupedMovements = nextMovements.filter((m) => {
-          if (seenIds.has(m.id)) return false;
-          seenIds.add(m.id);
-          return true;
+      try {
+        const res = await fetchWorkspaceMovementsPage(targetWorkspaceId, {
+          ...options,
+          cursor: cursorSnapshot,
         });
 
-        const nextRawData: StoreData = {
-          ...data,
-          movements: dedupedMovements,
-        };
-        setData(
-          scopeStoreDataByCategoryAccess(nextRawData, membershipSnapshot, selfCategoryAccess),
-        );
-        setMovementHasMore(res.data.hasMore);
-        movementCursorRef.current = res.data.nextCursor;
-      } else {
-        onNotifyErrorRef.current?.(res.error);
+        if (
+          !enabledRef.current ||
+          activeWorkspaceIdRef.current !== targetWorkspaceId ||
+          fetchSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+
+        if (res.ok) {
+          const membershipSnapshot = activeMembershipRef.current;
+          const accessSnapshot = selfCategoryAccessRef.current;
+          setData((current) => {
+            const seenIds = new Set(current.movements.map((m) => m.id));
+            const appended = res.data.movements.filter((m) => {
+              if (seenIds.has(m.id)) return false;
+              seenIds.add(m.id);
+              return true;
+            });
+            const nextRawData: StoreData = {
+              ...current,
+              movements: [...current.movements, ...appended],
+            };
+            return scopeStoreDataByCategoryAccess(nextRawData, membershipSnapshot, accessSnapshot);
+          });
+          setMovementHasMore(res.data.hasMore);
+          movementCursorRef.current = res.data.nextCursor;
+        } else {
+          setMovementLoadError(res.error);
+          onNotifyErrorRef.current?.(res.error);
+        }
+      } finally {
+        if (
+          fetchSeqRef.current === reqSeq &&
+          activeWorkspaceIdRef.current === targetWorkspaceId
+        ) {
+          loadingMoreRef.current = false;
+          setLoadingMoreMovements(false);
+        }
       }
-      setLoadingMoreMovements(false);
     },
-    [data, loadingMoreMovements, selfCategoryAccess],
+    [],
+  );
+
+  const fetchMovementsPage = useCallback(
+    async (options?: MovementQueryOptions) => {
+      const targetWorkspaceId = activeWorkspaceIdRef.current;
+      if (!targetWorkspaceId) {
+        return {
+          ok: false as const,
+          error: "No active workspace.",
+        };
+      }
+      return fetchWorkspaceMovementsPage(targetWorkspaceId, options);
+    },
+    [],
   );
 
   const fetchAllMovements = useCallback(
@@ -201,9 +244,16 @@ export function useCloudInventory({
 
   useEffect(() => {
     fetchSeqRef.current += 1;
+    loadingMoreRef.current = false;
+    movementCursorRef.current = null;
+    setMovementHasMore(false);
+    setLoadingMoreMovements(false);
+    setMovementLoadError(null);
+    setTotalMovementCount(null);
 
     if (!enabled || !workspaceId) {
       setData(createEmptyWorkspaceData());
+      selfCategoryAccessRef.current = null;
       setSelfCategoryAccess(null);
       setLoadError(null);
       setLoading(false);
@@ -214,6 +264,7 @@ export function useCloudInventory({
       ...createEmptyWorkspaceData(),
       settings: settingsRef.current,
     });
+    selfCategoryAccessRef.current = null;
     setSelfCategoryAccess(null);
     setLoadError(null);
     void reloadInventory(workspaceId);
@@ -418,7 +469,10 @@ export function useCloudInventory({
     recordMovement,
     movementHasMore,
     loadingMoreMovements,
+    movementLoadError,
+    totalMovementCount,
     loadMoreMovements,
+    fetchMovementsPage,
     fetchAllMovements,
   };
 }

@@ -7,7 +7,7 @@ import { NoWorkspacePage } from "@/features/auth/NoWorkspacePage";
 import { AccountErrorView, GateLoadingView } from "@/features/auth/WorkspaceGateViews";
 import { CategoriesPage } from "@/features/categories/CategoriesPage";
 import { InventoryPage } from "@/features/inventory/InventoryPage";
-import { MovementsPage } from "@/features/movements/MovementsPage";
+import { MovementsPage, type FetchMovementsPageFn } from "@/features/movements/MovementsPage";
 import { OverviewPage } from "@/features/overview/OverviewPage";
 import { ProductsPage } from "@/features/products/ProductsPage";
 import { ReportsPage } from "@/features/reports/ReportsPage";
@@ -23,6 +23,7 @@ import { useWorkspaceSelection } from "@/hooks/useWorkspaceSelection";
 import { useWorkspaceSettings } from "@/hooks/useWorkspaceSettings";
 import { useWorkspaceStore } from "@/hooks/useWorkspaceStore";
 import { resolveProfileAvatarUrl, resolveProfileDisplayName } from "@/lib/auth";
+import type { FetchAllMovementsForExportFn } from "@/lib/inventoryExport";
 import { validateStockAdjustment } from "@/lib/validation";
 import {
   createCategory,
@@ -79,6 +80,10 @@ export function WorkspaceApp({
   toasts,
   notify,
   dismissToast,
+  workspaceId,
+  totalMovementCount = null,
+  fetchMovementsPage,
+  fetchAllMovements,
 }: {
   mode: "cloud" | "local-demo";
   data: StoreData;
@@ -101,6 +106,10 @@ export function WorkspaceApp({
   toasts: Toast[];
   notify: NotifyFn;
   dismissToast: (id: number) => void;
+  workspaceId?: string;
+  totalMovementCount?: number | null;
+  fetchMovementsPage?: FetchMovementsPageFn;
+  fetchAllMovements?: FetchAllMovementsForExportFn;
 }) {
   const [page, setPage] = useHashRoute();
   const [workspaceDataJumpSeq, setWorkspaceDataJumpSeq] = useState(0);
@@ -269,8 +278,26 @@ export function WorkspaceApp({
         canManageCategories={capabilities.canManageCategories}
       />
     );
-  else if (page === "movements") content = <MovementsPage data={data} />;
-  else if (page === "reports") content = <ReportsPage data={data} notify={notify} />;
+  else if (page === "movements")
+    content = (
+      <MovementsPage
+        data={data}
+        workspaceId={workspaceId}
+        isCloudMode={isCloudMode}
+        totalMovementCount={totalMovementCount}
+        fetchMovementsPage={fetchMovementsPage}
+      />
+    );
+  else if (page === "reports")
+    content = (
+      <ReportsPage
+        data={data}
+        notify={notify}
+        workspaceId={workspaceId}
+        isCloudMode={isCloudMode}
+        fetchAllMovements={fetchAllMovements}
+      />
+    );
   else
     content = (
       <SettingsPage
@@ -285,6 +312,8 @@ export function WorkspaceApp({
         notify={notify}
         workspaceDataJumpSeq={workspaceDataJumpSeq}
         profileEditJumpSeq={profileEditJumpSeq}
+        workspaceId={workspaceId}
+        totalMovementCount={totalMovementCount}
         isCloudMode={isCloudMode}
         canViewWorkspaceSettings={capabilities.canViewWorkspaceSettings}
         canEditWorkspaceSettings={capabilities.canEditWorkspaceSettings}
@@ -899,6 +928,10 @@ export default function App() {
         toasts={toasts}
         notify={notify}
         dismissToast={dismissToast}
+        workspaceId={openedWorkspaceId}
+        totalMovementCount={cloudInventory.totalMovementCount}
+        fetchMovementsPage={cloudInventory.fetchMovementsPage}
+        fetchAllMovements={cloudInventory.fetchAllMovements}
       />
     );
   }

@@ -6,13 +6,16 @@ import { Modal } from "@/components/ui/Modal";
 import { UserProfileSection } from "@/features/settings/UserProfileCard";
 import { downloadTextFile } from "@/lib/download";
 import { dateTime } from "@/lib/format";
+import { fetchAllWorkspaceMovements } from "@/lib/inventoryApi";
 import { validateSettings } from "@/lib/validation";
 import {
   applyWorkspaceImport,
+  buildCompleteWorkspaceBackup,
   buildImportPreview,
   getBackupFilename,
   parseAndValidateBackup,
   serializeWorkspaceBackup,
+  type FetchAllMovementsForBackupFn,
 } from "@/lib/workspaceBackup";
 import type { ImportMode, WorkspaceBackup } from "@/types/backup";
 import type { AuthActionResult, UpdateOwnProfileInput, UserProfile } from "@/types/auth";
@@ -34,6 +37,9 @@ interface SettingsPageProps {
   notify: NotifyFn;
   workspaceDataJumpSeq?: number;
   profileEditJumpSeq?: number;
+  workspaceId?: string;
+  totalMovementCount?: number | null;
+  fetchAllMovementsForBackup?: FetchAllMovementsForBackupFn;
   isCloudMode?: boolean;
   canViewWorkspaceSettings?: boolean;
   canEditWorkspaceSettings?: boolean;
@@ -55,6 +61,9 @@ export function SettingsPage({
   notify,
   workspaceDataJumpSeq = 0,
   profileEditJumpSeq = 0,
+  workspaceId,
+  totalMovementCount = null,
+  fetchAllMovementsForBackup,
   isCloudMode = false,
   canViewWorkspaceSettings = true,
   canEditWorkspaceSettings = true,
@@ -71,6 +80,8 @@ export function SettingsPage({
   const [submitting, setSubmitting] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [backupError, setBackupError] = useState("");
   const [readingFile, setReadingFile] = useState(false);
   const [importError, setImportError] = useState("");
   const [importCandidate, setImportCandidate] = useState<{
@@ -83,6 +94,10 @@ export function SettingsPage({
   const [backupBeforeReset, setBackupBeforeReset] = useState(false);
   const [confirmResetText, setConfirmResetText] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const exportingBackupRef = useRef(false);
+  const backupReqSeqRef = useRef(0);
+  const activeWorkspaceIdRef = useRef(workspaceId);
+  activeWorkspaceIdRef.current = workspaceId;
 
   const hideWorkspaceAdminSettings = isCloudMode && !canViewWorkspaceSettings;
   const canEditWorkspaceFields = !isCloudMode || canEditWorkspaceSettings;
@@ -90,6 +105,13 @@ export function SettingsPage({
   const resolvedProfileFullName = profile?.fullName?.trim() || cloudUserName?.trim() || draft.userName;
   const resolvedProfileEmail = profile?.email || cloudUserEmail?.trim() || draft.userEmail;
   const resolvedProfileAvatarUrl = profile ? profile.avatarUrl : cloudAvatarUrl;
+
+  useEffect(() => {
+    backupReqSeqRef.current += 1;
+    exportingBackupRef.current = false;
+    setExportingBackup(false);
+    setBackupError("");
+  }, [workspaceId, isCloudMode]);
 
   useEffect(() => {
     setDraft(data.settings);
@@ -212,6 +234,74 @@ export function SettingsPage({
     if (!result.ok) {
       setSignOutError(result.error);
     }
+  };
+
+  const handleExportBackup = () => {
+    if (exportingBackupRef.current) return;
+    if (!isCloudMode) {
+      downloadWorkspaceBackup(data, notify);
+      return;
+    }
+
+    const reqSeq = ++backupReqSeqRef.current;
+    const targetWorkspaceId = workspaceId;
+    exportingBackupRef.current = true;
+    setExportingBackup(true);
+    setBackupError("");
+
+    void (async () => {
+      try {
+        const result = await buildCompleteWorkspaceBackup({
+          data,
+          workspaceId: targetWorkspaceId,
+          isCloudMode: true,
+          fetchAllMovements:
+            fetchAllMovementsForBackup ??
+            ((id) => fetchAllWorkspaceMovements(id)),
+        });
+
+        if (
+          backupReqSeqRef.current !== reqSeq ||
+          activeWorkspaceIdRef.current !== targetWorkspaceId
+        ) {
+          return;
+        }
+
+        if (!result.ok) {
+          setBackupError(result.error);
+          notify(result.error, "error");
+          return;
+        }
+
+        downloadTextFile(
+          result.data.content,
+          result.data.filename,
+          "application/json;charset=utf-8",
+        );
+        notify(`Workspace backup downloaded (${result.data.filename}).`);
+      } catch (err) {
+        if (
+          backupReqSeqRef.current !== reqSeq ||
+          activeWorkspaceIdRef.current !== targetWorkspaceId
+        ) {
+          return;
+        }
+        const message =
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : "Unable to generate workspace backup.";
+        setBackupError(message);
+        notify(message, "error");
+      } finally {
+        if (
+          backupReqSeqRef.current === reqSeq &&
+          activeWorkspaceIdRef.current === targetWorkspaceId
+        ) {
+          exportingBackupRef.current = false;
+          setExportingBackup(false);
+        }
+      }
+    })();
   };
 
   if (hideWorkspaceAdminSettings) {
@@ -415,7 +505,12 @@ export function SettingsPage({
                 <strong>{data.categories.length}</strong> categories
               </span>
               <span>
-                <strong>{data.movements.length}</strong> stock movements
+                <strong>
+                  {isCloudMode && typeof totalMovementCount === "number"
+                    ? totalMovementCount.toLocaleString()
+                    : data.movements.length.toLocaleString()}
+                </strong>{" "}
+                stock movements
               </span>
             </div>
             <p className="settings-note">
@@ -427,9 +522,10 @@ export function SettingsPage({
                 type="button"
                 variant="secondary"
                 icon="download"
-                onClick={() => downloadWorkspaceBackup(data, notify)}
+                disabled={exportingBackup}
+                onClick={handleExportBackup}
               >
-                Export backup (.json)
+                {exportingBackup ? "Exporting backup…" : "Export backup (.json)"}
               </Button>
               {!isCloudMode && (
                 <>
@@ -453,6 +549,11 @@ export function SettingsPage({
                 </>
               )}
             </div>
+            {backupError && (
+              <div className="inline-alert error" role="alert">
+                {backupError}
+              </div>
+            )}
             {importError && (
               <div className="inline-alert error" role="alert">
                 {importError}

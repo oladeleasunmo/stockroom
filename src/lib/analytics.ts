@@ -333,6 +333,102 @@ export function resolveDateRangeWindow(
   };
 }
 
+const dateTimePartsCache = new Map<string, Intl.DateTimeFormat>();
+
+function getDateTimePartsFormatter(timeZone: string): Intl.DateTimeFormat {
+  let cached = dateTimePartsCache.get(timeZone);
+  if (!cached) {
+    cached = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    dateTimePartsCache.set(timeZone, cached);
+  }
+  return cached;
+}
+
+function wallClockMsInTimeZone(utcMs: number, timeZone: string): number {
+  const parts = getDateTimePartsFormatter(timeZone).formatToParts(new Date(utcMs));
+  const year = Number(parts.find((p) => p.type === "year")?.value ?? 1970);
+  const month = Number(parts.find((p) => p.type === "month")?.value ?? 1);
+  const day = Number(parts.find((p) => p.type === "day")?.value ?? 1);
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? 0) % 24;
+  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+  const second = Number(parts.find((p) => p.type === "second")?.value ?? 0);
+  return Date.UTC(year, month - 1, day, hour, minute, second, 0);
+}
+
+export function dateKeyStartToUtcIso(dateKey: string, timeZone?: string): string {
+  if (!isValidDateKey(dateKey)) {
+    return dateKey;
+  }
+  const [year, month, day] = dateKey.split("-").map(Number);
+  if (!timeZone) {
+    return new Date(year, month - 1, day, 0, 0, 0, 0).toISOString();
+  }
+
+  const targetUtcGuess = Date.UTC(year, month - 1, day, 0, 0, 0, 0);
+  const offset1 = wallClockMsInTimeZone(targetUtcGuess, timeZone) - targetUtcGuess;
+  const candidate1 = targetUtcGuess - offset1;
+  const offset2 = wallClockMsInTimeZone(candidate1, timeZone) - candidate1;
+  const candidate2 = targetUtcGuess - offset2;
+  return new Date(candidate2).toISOString();
+}
+
+export type QueryDateBounds = {
+  preset: DateRangePreset;
+  startKey: string | null;
+  endKey: string | null;
+  startIso?: string;
+  endExclusiveIso?: string;
+  isIncompleteCustomRange: boolean;
+};
+
+export function resolveQueryDateBounds(
+  filterInput: DateRangeFilter | string,
+  options?: AnalyticsOptions,
+): QueryDateBounds {
+  const filter = normalizeFilter(filterInput);
+  if (filter.preset === "all") {
+    return {
+      preset: "all",
+      startKey: null,
+      endKey: null,
+      startIso: undefined,
+      endExclusiveIso: undefined,
+      isIncompleteCustomRange: false,
+    };
+  }
+
+  const window = resolveDateRangeWindow(filter, [], options);
+  if (window.isIncompleteCustomRange || !window.startKey || !window.endKey) {
+    return {
+      preset: filter.preset,
+      startKey: null,
+      endKey: null,
+      startIso: undefined,
+      endExclusiveIso: undefined,
+      isIncompleteCustomRange: window.isIncompleteCustomRange,
+    };
+  }
+
+  const nextDayKey = addDaysToDateKey(window.endKey, 1);
+  return {
+    preset: filter.preset,
+    startKey: window.startKey,
+    endKey: window.endKey,
+    startIso: dateKeyStartToUtcIso(window.startKey, options?.timeZone),
+    endExclusiveIso: dateKeyStartToUtcIso(nextDayKey, options?.timeZone),
+    isIncompleteCustomRange: false,
+  };
+}
+
 export function filterMovementsByDateRange(
   movements: StockMovement[],
   filterInput: DateRangeFilter | string,

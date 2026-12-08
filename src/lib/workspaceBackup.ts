@@ -180,6 +180,62 @@ export function serializeWorkspaceBackup(data: StoreData, now = new Date()): str
   return JSON.stringify(createWorkspaceBackup(data, now), null, 2);
 }
 
+export type FetchAllMovementsForBackupFn = (
+  workspaceId: string,
+) => Promise<{ ok: boolean; data?: StockMovement[]; error?: string }>;
+
+export async function buildCompleteWorkspaceBackup({
+  data,
+  workspaceId,
+  isCloudMode = false,
+  fetchAllMovements,
+  now = new Date(),
+}: {
+  data: StoreData;
+  workspaceId?: string;
+  isCloudMode?: boolean;
+  fetchAllMovements?: FetchAllMovementsForBackupFn;
+  now?: Date;
+}): Promise<
+  | { ok: true; data: { content: string; filename: string; backup: WorkspaceBackup } }
+  | { ok: false; error: string }
+> {
+  let targetData = data;
+
+  if (isCloudMode) {
+    const trimmedWorkspaceId = workspaceId?.trim() ?? "";
+    if (!trimmedWorkspaceId || !fetchAllMovements) {
+      return {
+        ok: false,
+        error: "Unable to export workspace backup because the active workspace is not ready.",
+      };
+    }
+
+    const res = await fetchAllMovements(trimmedWorkspaceId);
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        error: res.error ?? "Unable to load complete movement history for workspace backup.",
+      };
+    }
+
+    targetData = {
+      ...data,
+      movements: res.data,
+    };
+  }
+
+  const backup = createWorkspaceBackup(targetData, now);
+  return {
+    ok: true,
+    data: {
+      backup,
+      content: JSON.stringify(backup, null, 2),
+      filename: getBackupFilename(now),
+    },
+  };
+}
+
 export function assertStoreIntegrity(store: StoreData): void {
   const categoryIds = new Set<string>();
   for (const category of store.categories) {
