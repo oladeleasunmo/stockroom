@@ -10,7 +10,7 @@ Who can change inventory? Can two businesses share the same application without 
 
 Those questions shaped the way I approached this project. Stockroom became a way to work across the full stack: the interface, application state, database structure, permissions, and the less obvious edge cases that appear when those pieces meet.
 
-If you'd prefer a shorter look at the engineering decisions behind it, I've put together a [technical walkthrough](docs/technical-walkthrough.md).
+If you'd prefer a shorter look at the engineering decisions behind it, I've put together a [technical walkthrough](docs/technical-walkthrough.md). I also documented a few real examples of how I reviewed and corrected AI-assisted implementation work in the [AI-assisted engineering evaluation case study](docs/ai-assisted-engineering-evaluation.md).
 
 ---
 
@@ -68,7 +68,7 @@ Rather than treating this as a collection of dashboard screens, I approached it 
 - **Workspaces:** create and switch between workspaces, each with its own inventory data.
 - **Team access:** invite members, assign workspace roles, and restrict staff access to selected categories.
 - **Account and workspace settings:** manage profile details, workspace preferences, and data backups.
-- **Data portability:** export inventory data and movement history as CSV or a workspace JSON backup.
+- **Data portability:** export inventory data and movement history as CSV and a workspace JSON backup.
 
 The goal was to make the main workflows understandable while keeping the rules that protect the data outside the presentation layer.
 
