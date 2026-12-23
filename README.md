@@ -10,6 +10,8 @@ Who can change inventory? Can two businesses share the same application without 
 
 Those questions shaped the way I approached this project. Stockroom became a way to work across the full stack: the interface, application state, database structure, permissions, and the less obvious edge cases that appear when those pieces meet.
 
+If you'd prefer a shorter look at the engineering decisions behind it, I've put together a [technical walkthrough](docs/technical-walkthrough.md).
+
 ---
 
 ## A look at the application
